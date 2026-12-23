@@ -1,6 +1,6 @@
 {******************************************************************************}
 {                                                                              }
-{  uSkiaVirtualTree v0.5                                                        }
+{  uSkiaVirtualTree v0.6                                                        }
 {                                                                              }
 {  A modern, high-performance virtualized TreeGrid control for FireMonkey,     }
 {  rendered 100% with Skia (Skia4Delphi / FMX.Skia, RAD Studio 11.2+/12/13).   }
@@ -56,6 +56,12 @@
 {    idle typing, searching across every visible column), all matching          }
 {    substrings are highlighted with translucent aqua rounded rects and any      }
 {    cell containing a match gets a 1 px aqua inner border.                     }
+{  - Custom Skia Hints: cell / header / footer / scrollbar-tick tooltips        }
+{    rendered by the tree itself (rounded panel, word-wrapped text, subtle      }
+{    shadow) with the add-node effect engine reused for the fade / slide /      }
+{    pop-scale reveal; HintOptions selects what shows hints (truncated cells   }
+{    only, headers, footers, tick captions), HintDelay times the hover dwell   }
+{    and OnGetHint can override or veto every text.                            }
 {                                                                              }
 {  Threading contract: every frame is produced on the worker thread while      }
 {  the tree holds FTreeLock. The data and paint callbacks - OnGetText,           }
@@ -80,13 +86,30 @@ unit uSkiaVirtualTree;
 {$R-}
 {$Q-}
 
+{ Framework switch: identical to uSkiaCustomThreadedBase. The tree builds }
+{ against FireMonkey by default; defining SKTREE_VCL or FRAMEWORK_VCL in  }
+{ the project options compiles it for the VCL instead. Only the thin host }
+{ layer (input overrides, cursor, clipboard, inline editor) follows the   }
+{ switch - rendering, layout, effects, hot tracking and hints are shared. }
+{$IF Defined(SKTREE_VCL) or Defined(FRAMEWORK_VCL)}
+  {$DEFINE SKVT_VCL}
+{$ELSE}
+  {$DEFINE SKVT_FMX}
+{$IFEND}
+
 interface
 
 uses
   System.SysUtils, System.Types, System.UITypes, System.Classes, System.Math,
   System.StrUtils, System.Diagnostics, System.Generics.Collections,
-  System.Generics.Defaults, System.SyncObjs, System.Skia, FMX.Types,
-  FMX.Controls, FMX.Forms, FMX.Graphics, FMX.Edit, FMX.Platform, FMX.Skia,
+  System.Generics.Defaults, System.SyncObjs, System.Skia,
+  {$IFDEF SKVT_VCL}
+    Winapi.Windows, Winapi.Messages, Vcl.Controls, Vcl.Forms, Vcl.StdCtrls,
+    Vcl.Clipbrd, Vcl.Graphics,
+  {$ELSE}
+    FMX.Types, FMX.Controls, FMX.Forms, FMX.Graphics, FMX.Edit, FMX.Platform,
+    FMX.Skia,
+  {$ENDIF}
   uSkiaCustomThreadedBase;
 
 const
@@ -109,9 +132,15 @@ const
   SKTREE_SEARCH_TIMEOUT = 0.7;  // seconds until type-ahead resets and the badge fades
   { Scrollbar track markers: bookmarks and active FilterText matches are drawn  }
   { as proportional ticks inside the vertical scrollbar track. Hovering fans    }
-  { closely spaced ticks apart so every one of them can be hit individually.   }
+  { the cluster of closely spaced ticks apart around its fixed midpoint so    }
+  { every one of them can be hit individually without the positions wobbling  }
+  { with the exact cursor position.                                           }
   SKTREE_TICK_FAN_RANGE = 36.0; // cursor capture radius around a hovered tick
-  SKTREE_TICK_FAN_PITCH = 14.0; // minimum pitch between fanned ticks
+  SKTREE_TICK_FAN_PITCH = 7.5;  // minimum pitch between fanned ticks
+  { Two ticks belong to the same cluster while their true track positions }
+  { are no further apart than this; the cluster then fans around its own  }
+  { fixed midpoint instead of the cursor.                                 }
+  SKTREE_TICK_CLUSTER_GAP = 20.0; // max true-distance of cluster neighbours
   { High-resolution sand: one 2x2 grain per text/icon pixel. Background-    }
   { matched pixels are skipped so the whole budget is spent on real ink.     }
   SKTREE_MAX_PARTICLES = 10000; // hard safety cap for particle effects
@@ -133,6 +162,47 @@ const
   SKTREE_ICON_AREA = 20;   // width of the icon hit/paint area in px
   SKTREE_DOUBLECLICK_MS = 450;  // double click detection window in ms
   SKTREE_TARGET_FPS = 120;  // worker thread frame rate while awake
+  { Custom Skia hints: the tooltip panel geometry and animation tuning. The }
+  { reveal reuses the add-node effect enum, so only the metrics live here.  }
+  SKTREE_HINT_RADIUS = 6;   // corner radius of the hint panel in px
+  SKTREE_HINT_PAD_X = 8;    // horizontal text padding inside the panel
+  SKTREE_HINT_PAD_Y = 5;    // vertical text padding inside the panel
+  SKTREE_HINT_LINE_GAP = 2; // extra gap between wrapped text lines
+  SKTREE_HINT_OFFSET = 14;  // distance of the panel from the hover target
+  { Framework-neutral virtual key codes. The values are identical to the }
+  { FMX vk* constants and the Windows VK_* codes, so the shared keyboard  }
+  { pipeline (navigation, editing, delete, copy, search) compiles and    }
+  { behaves the same under both frameworks.                              }
+  SKVT_VK_UP = 38;
+  SKVT_VK_DOWN = 40;
+  SKVT_VK_LEFT = 37;
+  SKVT_VK_RIGHT = 39;
+  SKVT_VK_HOME = 36;
+  SKVT_VK_END = 35;
+  SKVT_VK_PRIOR = 33;
+  SKVT_VK_NEXT = 34;
+  SKVT_VK_SPACE = 32;
+  SKVT_VK_RETURN = 13;
+  SKVT_VK_ESCAPE = 27;
+  SKVT_VK_F2 = 113;
+  SKVT_VK_F3 = 114;
+  SKVT_VK_DELETE = 46;
+  SKVT_VK_A = 65;
+  SKVT_VK_B = 66;
+  SKVT_VK_C = 67;
+  { Framework cursor mapping: FMX exposes the horizontal resize cursor as }
+  { crHSplit, the VCL as crSizeWE; everything else is named identically.  }
+  {$IFDEF SKVT_VCL}
+  SKVT_CURSOR_DEFAULT = crDefault;
+  SKVT_CURSOR_SIZEWE = crSizeWE;
+  SKVT_CURSOR_HAND = crHandPoint;
+  SKVT_CURSOR_IBEAM = crIBeam;
+  {$ELSE}
+  SKVT_CURSOR_DEFAULT = crDefault;
+  SKVT_CURSOR_SIZEWE = crHSplit;
+  SKVT_CURSOR_HAND = crHandPoint;
+  SKVT_CURSOR_IBEAM = crIBeam;
+  {$ENDIF}
 
 type
   { ------------------------------------------------------------------------ }
@@ -195,7 +265,13 @@ type
 
   TSkiaTreeScrollMode = (smInstant, smSmooth, smElastic);
 
-  TSkiaTreeClearEffect = (ceNone, ceFadeOut, ceSlideAway, cePixelSandFall, ceShatter);
+  { How an active FilterText treats non-matching nodes: fmHighlight keeps the }
+  { whole tree visible and only decorates matches (substring highlights, cell }
+  { borders, scrollbar ticks), while fmHideNonMatching additionally folds     }
+  { non-matching branches away through the vsFiltered flag.                   }
+  TSkFilterMode = (fmHighlight, fmHideNonMatching);
+
+  TSkiaTreeClearEffect = (ceNone, ceFadeOut, ceSlideAway, cePixelSandFall, ceShatter, ceDustDisintegrate);
 
   TSkiaTreeDeleteEffect = (deNone, deDustDisintegrate, deFadeOut, deSlideAway, dePixelSandFall, deShatter);
 
@@ -237,6 +313,20 @@ type
   TSkColumnOption = (coVisible, coDraggable, coResizable, coShowDropMark, coAutoSpring, coAllowSort, coDropDown, coRating, coProgress, coSparkline, coToolbar);
 
   TSkColumnOptions = set of TSkColumnOption;
+  { Granular hot tracking: every element can independently highlight its }
+  { background, its 1 px border and/or its font while hovered, so a      }
+  { preset can show a hot border + hot font without washing a            }
+  { translucent fill over the row text.                                  }
+  TSkHotTrackPart = (htpRowBackground, htpRowBorder, htpRowFont, htpCellBackground, htpCellBorder, htpCellFont, htpHeaderBackground, htpHeaderBorder, htpHeaderFont, htpFooterBackground, htpFooterBorder, htpFooterFont, htpExpander, htpCheck);
+  TSkHotTrackParts = set of TSkHotTrackPart;
+  { Custom Skia hints: what the tree shows tooltips for and how they behave. }
+  { hoShowHints is the master switch; hoTruncatedOnly limits data cells to  }
+  { text that does not fit; hoHeaderHints / hoFooterHints enable the header }
+  { and footer bands; hoFollowCursor keeps the panel glued to the cursor;   }
+  { hoTrackTicks reuses the hint renderer for the scrollbar tick captions.  }
+  TSkHintOption = (hoShowHints, hoTruncatedOnly, hoHeaderHints, hoFooterHints, hoFollowCursor, hoTrackTicks);
+
+  TSkHintOptions = set of TSkHintOption;
   { Internal state of the overlay scrollbars (which one, if any, is active). }
   TSkScrollbarDragKind = (bkNone, bkVertical, bkHorizontal);
   { ------------------------------------------------------------------------ }
@@ -331,9 +421,25 @@ type
   TSkiaTreeCellButtonClickEvent = procedure(Sender: TObject; ANode: PVirtualNode; AColumn: Integer; const AButton: string) of object;
   { Hover state of a toolbar button changed (for status-bar hints etc.).   }
   TSkiaTreeCellButtonHotEvent = procedure(Sender: TObject; ANode: PVirtualNode; AColumn: Integer; const AButton: string) of object;
+  { Custom hints: supply or veto the tooltip text of a hover target.        }
+  { AColumn >= 0 marks a data cell (or the tick of that node's row);        }
+  { ANode = nil marks the header / footer cell of AColumn. Leave AHintText  }
+  { empty and AAllow True to keep the built-in text.                        }
+  TSkGetHintEvent = procedure(Sender: TObject; ANode: PVirtualNode; AColumn: Integer; var AHintText: string; var AAllow: Boolean) of object;
   { Filtering: return True to keep the node. When AChildrenMatched is True  }
   { the node is kept anyway so matches deeper in the subtree stay visible.  }
   TSkiaTreeFilterEvent = procedure(Sender: TObject; ANode: PVirtualNode; const AText: string; var AInclude: Boolean) of object;
+  { Context popup hook: fired on a right click before any built-in reaction.
+    ANode / AColumn name the hit row and column (ANode = nil and AColumn = -1
+    on the free area, ANode = nil with AColumn >= 0 on a column header).
+    ALocalPos is the press position in control coordinates, AScreenPos the
+    same point on screen for Popup(X, Y). Set AHandled to True to consume the
+    click; on headers the built-in column-visibility menu only opens when the
+    handler leaves AHandled False, so the caller decides per click which }
+  { menu appears. }
+  TSkNodeContextPopupEvent = procedure(Sender: TObject; ANode: PVirtualNode;
+    AColumn: Integer; const ALocalPos, AScreenPos: TPointF;
+    var AHandled: Boolean) of object;
   { Per-column footer text, queried for every visible column's footer cell. }
   TSkiaTreeFooterTextEvent = procedure(Sender: TObject; AColumn: Integer; var AText: string) of object;
   { Icon kind resolved per node before the built-in vector icons are drawn. }
@@ -382,23 +488,57 @@ type
     FArrowHotColor: TAlphaColor;
     FFocusBorderColor: TAlphaColor;
     FHotTrackColor: TAlphaColor;
+    { Separate hot colors per element. HotTrackColor stays as the shared }
+    { preset/fallback these were derived from.                           }
+    FRowHotBackground: TAlphaColor;
+    FRowHotBorder: TAlphaColor;
+    FRowHotText: TAlphaColor;
+    FCellHotBackground: TAlphaColor;
+    FCellHotBorder: TAlphaColor;
+    FCellHotText: TAlphaColor;
+    FHeaderHotBackground: TAlphaColor;
+    FHeaderHotBorder: TAlphaColor;
+    FHeaderHotText: TAlphaColor;
+    FFooterHotBackground: TAlphaColor;
+    FFooterHotBorder: TAlphaColor;
+    FFooterHotText: TAlphaColor;
+    { Hint panel colors. HintBorder = 0 is the sentinel for "use the active }
+    { hot border color of the hovered area" (CellHotBorder etc.).           }
+    FHintBackground: TAlphaColor;
+    FHintBorder: TAlphaColor;
+    FHintText: TAlphaColor;
     procedure SetColor(var AField: TAlphaColor; const AValue: TAlphaColor);
     procedure SetAccent(const AValue: TAlphaColor);
     procedure SetArrowColor(const AValue: TAlphaColor);
     procedure SetArrowExpandedColor(const AValue: TAlphaColor);
     procedure SetArrowHotColor(const AValue: TAlphaColor);
     procedure SetBackground(const AValue: TAlphaColor);
+    procedure SetCellHotBackground(const AValue: TAlphaColor);
+    procedure SetCellHotBorder(const AValue: TAlphaColor);
+    procedure SetCellHotText(const AValue: TAlphaColor);
     procedure SetCheckMark(const AValue: TAlphaColor);
     procedure SetFocusBorderColor(const AValue: TAlphaColor);
+    procedure SetFooterHotBackground(const AValue: TAlphaColor);
+    procedure SetFooterHotBorder(const AValue: TAlphaColor);
+    procedure SetFooterHotText(const AValue: TAlphaColor);
     procedure SetGridLine(const AValue: TAlphaColor);
     procedure SetHeaderBackground(const AValue: TAlphaColor);
     procedure SetHeaderBorder(const AValue: TAlphaColor);
     procedure SetHeaderHot(const AValue: TAlphaColor);
+    procedure SetHeaderHotBackground(const AValue: TAlphaColor);
+    procedure SetHeaderHotBorder(const AValue: TAlphaColor);
+    procedure SetHeaderHotText(const AValue: TAlphaColor);
     procedure SetHeaderText(const AValue: TAlphaColor);
+    procedure SetHintBackground(const AValue: TAlphaColor);
+    procedure SetHintBorder(const AValue: TAlphaColor);
+    procedure SetHintText(const AValue: TAlphaColor);
     procedure SetHotTrackColor(const AValue: TAlphaColor);
     procedure SetRow(const AValue: TAlphaColor);
     procedure SetRowAlternate(const AValue: TAlphaColor);
     procedure SetRowHot(const AValue: TAlphaColor);
+    procedure SetRowHotBackground(const AValue: TAlphaColor);
+    procedure SetRowHotBorder(const AValue: TAlphaColor);
+    procedure SetRowHotText(const AValue: TAlphaColor);
     procedure SetRowSelected(const AValue: TAlphaColor);
     procedure SetScrollBar(const AValue: TAlphaColor);
     procedure SetScrollBarHot(const AValue: TAlphaColor);
@@ -426,10 +566,31 @@ type
     property HeaderBorder: TAlphaColor read FHeaderBorder write SetHeaderBorder default $FF33333F;
     property HeaderHot: TAlphaColor read FHeaderHot write SetHeaderHot default $FF262631;
     property HeaderText: TAlphaColor read FHeaderText write SetHeaderText default $FFB9BCC9;
+    { Hint panel colors. HintBorder defaults to 0, the sentinel that makes  }
+    { the hint frame follow the active hot border color of the hovered area }
+    { (CellHotBorder for cells / ticks, HeaderHotBorder / FooterHotBorder   }
+    { for the bands, RowHotBorder / HotTrackColor as fallback).             }
+    property HintBackground: TAlphaColor read FHintBackground write SetHintBackground default $FF20202A;
+    property HintBorder: TAlphaColor read FHintBorder write SetHintBorder default 0;
+    property HintText: TAlphaColor read FHintText write SetHintText default $FFF2F4FF;
     { Translucent highlight of hot-tracked elements: hovered cells, the row
       accent bar, header/footer hover, the visibility menu selection and the
       scrollbar thumb. Alpha carries the translucency, so keep it < $FF. }
     property HotTrackColor: TAlphaColor read FHotTrackColor write SetHotTrackColor default $6600FFFF;
+    { Per-element hot colors used by the HotTrackParts rendering. Backgrounds
+      stay translucent, borders and fonts are opaque tints of the accent. }
+    property RowHotBackground: TAlphaColor read FRowHotBackground write SetRowHotBackground default $3300FFFF;
+    property RowHotBorder: TAlphaColor read FRowHotBorder write SetRowHotBorder default $8C00FFFF;
+    property RowHotText: TAlphaColor read FRowHotText write SetRowHotText default $FF9FF7FF;
+    property CellHotBackground: TAlphaColor read FCellHotBackground write SetCellHotBackground default $2600FFFF;
+    property CellHotBorder: TAlphaColor read FCellHotBorder write SetCellHotBorder default $B300FFFF;
+    property CellHotText: TAlphaColor read FCellHotText write SetCellHotText default $FF9FF7FF;
+    property HeaderHotBackground: TAlphaColor read FHeaderHotBackground write SetHeaderHotBackground default $2600FFFF;
+    property HeaderHotBorder: TAlphaColor read FHeaderHotBorder write SetHeaderHotBorder default $8C00FFFF;
+    property HeaderHotText: TAlphaColor read FHeaderHotText write SetHeaderHotText default $FF9FF7FF;
+    property FooterHotBackground: TAlphaColor read FFooterHotBackground write SetFooterHotBackground default $2600FFFF;
+    property FooterHotBorder: TAlphaColor read FFooterHotBorder write SetFooterHotBorder default $8C00FFFF;
+    property FooterHotText: TAlphaColor read FFooterHotText write SetFooterHotText default $FF9FF7FF;
     property Row: TAlphaColor read FRow write SetRow default $FF1D1D27;
     property RowAlternate: TAlphaColor read FRowAlternate write SetRowAlternate default $FF21212C;
     property RowHot: TAlphaColor read FRowHot write SetRowHot default $FF292936;
@@ -640,6 +801,21 @@ type
       end;
 
       TSkEditorState = (tesNone, tesEditing, tesCommitting, tesCancelling);
+    { One hover target of the custom hint system. htNone means "no hint". }
+      TSkHintTarget = (htNone, htCell, htHeader, htFooter, htTrackTick);
+    { Live state of the custom hint: target identity, anchored panel text, }
+    { reveal progress and the stamps driving delay + fade.                 }
+      TSkHintState = record
+        Target: TSkHintTarget;
+        Node: PVirtualNode;        // htCell / htTrackTick row (nil otherwise)
+        Column: Integer;           // htCell / htHeader / htFooter column
+        Anchor: TPointF;           // panel anchor in control coordinates
+        Text: string;              // word-wrapped caption lines (#10 separated)
+        BorderColor: TAlphaColor;  // resolved frame color of the hovered area
+        StartStamp: Double;        // FAnimClock when the hover started
+        RevealStamp: Double;       // FAnimClock when the delay expired (-1 = pending)
+        Shown: Boolean;            // panel is currently visible
+      end;
   private
     // --- structure ---------------------------------------------------------
     FRoot: PVirtualNode;
@@ -665,14 +841,23 @@ type
     FHeaderDragIndex: Integer;
     FHeaderDragStart: TPointF;
     FHeaderInsertIndex: Integer;
+    // --- custom hints ---------------------------------------------------------
+    FHintOptions: TSkHintOptions;
+    FHintEffect: TSkiaTreeAddNodeEffect;
+    FHintDelay: Single;
+    FHintAnimDuration: Single;
+    FHintMaxWidth: Single;
+    FHint: TSkHintState;
     // --- footer --------------------------------------------------------------
     FShowFooter: Boolean;
     FFooterHeight: Single;
     FFixedColumns: Integer;
     // --- filtering -----------------------------------------------------------
     FFilterText: string;
+    FFilterMode: TSkFilterMode;
     // --- hot tracking ---------------------------------------------------------
     FHotTrack: Boolean;
+    FHotTrackParts: TSkHotTrackParts; // which visual parts respond to hover
     FHotColumnIndex: Integer;      // column whose cell is hot (-1 = none)
     FHotInToggle: Boolean;         // cursor over an expander
     FHotInCheck: Boolean;          // cursor over a check glyph
@@ -695,6 +880,11 @@ type
     FComboWasCaptured: Boolean;    // the opening click must not pick at once
     // Interactive sub-cell hot state (rating star, toolbar button).
     FHotCellPartIndex: Integer;    // star / button index under the cursor (-1 = none)
+    // --- context popup ---------------------------------------------------------
+    // Row / column of the last right click handed to OnNodeContextPopup; menu
+    // click handlers read them back through ContextNode / ContextColumn.
+    FContextNode: PVirtualNode;
+    FContextColumn: Integer;
     // --- options -----------------------------------------------------------
     FTheme: TSkiaTreeTheme;
     FColors: TSkiaTreeColors;
@@ -841,6 +1031,8 @@ type
     FOnGetSparkline: TSkiaTreeGetSparklineEvent;
     FOnCellButtonClick: TSkiaTreeCellButtonClickEvent;
     FOnCellButtonHot: TSkiaTreeCellButtonHotEvent;
+    FOnGetHint: TSkGetHintEvent;
+    FOnNodeContextPopup: TSkNodeContextPopupEvent;
     // --- private getters / setters -------------------------------------------
     function GetExpanded(ANode: PVirtualNode): Boolean;
     function GetNodeCheckState(ANode: PVirtualNode): TCheckState;
@@ -872,6 +1064,12 @@ type
     procedure SetSelected(ANode: PVirtualNode; const AValue: Boolean);
     procedure SetShowGridLines(const AValue: Boolean);
     procedure SetShowIcons(const AValue: Boolean);
+    procedure SetHotTrackParts(const AValue: TSkHotTrackParts);
+    procedure SetHintOptions(const AValue: TSkHintOptions);
+    procedure SetHintEffect(const AValue: TSkiaTreeAddNodeEffect);
+    procedure SetHintDelay(const AValue: Single);
+    procedure SetHintAnimDuration(const AValue: Single);
+    procedure SetHintMaxWidth(const AValue: Single);
     procedure SetShowScrollBars(const AValue: Boolean);
     procedure SetShowTreeLines(const AValue: Boolean);
     procedure SetIndentWidth(const AValue: Single);
@@ -915,7 +1113,17 @@ type
     procedure ClearDragState;
     procedure CommitEditor(const ACancel: Boolean);
     procedure EditorExit(Sender: TObject);
+    { Editor key handling is split per framework: FMX delivers a KeyChar }
+    { alongside the key code, VCL only the key code. Both delegate to the }
+    { shared EditorKeyDownCore below.                                     }
+    {$IFDEF SKVT_FMX}
     procedure EditorKeyDown(Sender: TObject; var Key: Word; var KeyChar: WideChar; Shift: TShiftState);
+    {$ELSE}
+    procedure EditorKeyDown(Sender: TObject; var Key: Word; Shift: TShiftState);
+    {$ENDIF}
+    procedure EditorKeyDownCore(var Key: Word);
+    { Places the inline editor; coordinates are rounded for the VCL. }
+    procedure SetEditorBounds(const ALeft, ATop, AWidth, AHeight: Single);
     procedure EndDrag(const AAccept: Boolean);
     procedure EnsureFonts;
     procedure FreeSubtree(var ANode: PVirtualNode);
@@ -946,6 +1154,9 @@ type
     procedure UpdateDragState(const AX, AY: Single);
     procedure VisualChanged;
     procedure RequestRender;
+    { Asks the UI thread to blit the current back buffer: directly when }
+    { called on the main thread, queued via TThread.Queue otherwise.     }
+    procedure QueueRedraw;
     procedure ScheduleSleep;
     function CaptureRegionSurface(const ARegion: TRectF): ISkSurface;
     procedure StartOverlayImage(const ASurface: ISkSurface; const ARegion: TRectF; const ASlide: Boolean; const ARemovedHeight: Single);
@@ -957,7 +1168,7 @@ type
     procedure DrawRowsRegion(const ACanvas: ISkCanvas);
     procedure DrawHeader(const ACanvas: ISkCanvas);
     procedure DrawRow(const ACanvas: ISkCanvas; const ARowIndex: Integer; const ARowRect: TRectF; const AAlphaMul, AOffsetX: Single);
-    procedure DrawTreeLines(const ACanvas: ISkCanvas; ANode: PVirtualNode; const ARowRect: TRectF; const ABaseX: Single; const AAlphaMul: Single);
+    procedure DrawTreeLines(const ACanvas: ISkCanvas; ANode: PVirtualNode; const ARowRect: TRectF; const ABaseX, AClipRight: Single; const AAlphaMul: Single);
     procedure DrawNodeIcon(const ACanvas: ISkCanvas; ANode: PVirtualNode; const ARect: TRectF; const AAlphaMul: Single);
     procedure DrawIconGlyph(const ACanvas: ISkCanvas; const AKind: TSkNodeIconKind; const ARect: TRectF; const AColor: TAlphaColor; const AAlphaMul: Single);
     procedure DrawCellText(const ACanvas: ISkCanvas; ANode: PVirtualNode; AColumn: Integer; const ACellText: string; const ATextRect: TRectF; const AAlphaMul: Single; const ABold: Boolean = False);
@@ -983,6 +1194,7 @@ type
     procedure ApplyFilterInternal;
     function GetFiltered(ANode: PVirtualNode): Boolean;
     procedure SetFilterText(const AValue: string);
+    procedure SetFilterMode(const AValue: TSkFilterMode);
     procedure SetShowFooter(const AValue: Boolean);
     procedure SetFooterHeight(const AValue: Single);
     procedure SetHotTrack(const AValue: Boolean);
@@ -1060,6 +1272,62 @@ type
     procedure DrawCellMatchBorder(const ACanvas: ISkCanvas; const ACellRect: TRectF; const AAlphaMul: Single);
     { Cycles the visible nodes matching the active search / filter text. }
     procedure JumpToNextSearchMatch(const ABackward: Boolean);
+    { ---- custom hints ------------------------------------------------------- }
+    { Resets the running hint (target change, click, wheel scroll, leave). The }
+    { panel disappears without a fade so the next hover starts a fresh delay.  }
+    procedure ResetHint;
+    { Resolves the hover target under the cursor and restarts / keeps the hint }
+    { delay timer accordingly. Runs inside MouseMove under FTreeLock.          }
+    procedure UpdateHintHover(const AX, AY: Single);
+    { Runs the delay + reveal animation of the hint on the worker thread. }
+    procedure StepHint(const ADeltaSeconds: Double);
+    { Draws the hint panel as the last overlay on top of everything. }
+    procedure DrawHint(const ACanvas: ISkCanvas);
+    { Wraps AText into lines of at most FHintMaxWidth and joins them with #10. }
+    function WrapHintText(const AText: string): string;
+    { ---- framework-shared pointer input pipeline ------------------------- }
+    { The whole interaction logic lives in these framework-agnostic methods }
+    { (Single coordinates, TShiftState, virtual key codes). The FMX mouse / }
+    { key overrides and the VCL message handlers below are thin adapters    }
+    { that only translate their framework events into these calls.          }
+    procedure HandlePointerDown(Button: TMouseButton; Shift: TShiftState; X, Y: Single);
+    procedure HandlePointerMove(Shift: TShiftState; X, Y: Single);
+    procedure HandlePointerUp(Button: TMouseButton; Shift: TShiftState; X, Y: Single);
+    procedure HandleWheel(Shift: TShiftState; WheelDelta: Integer; var Handled: Boolean);
+    procedure HandlePointerLeave;
+    { Applies the shared keyboard logic (navigation, editing, delete, copy, }
+    { incremental search) for a translated key. KeyChar feeds the printable }
+    { character pipeline (FMX only; VCL passes #0 for non-printable keys).  }
+    procedure HandleKeyDownShared(var Key: Word; var KeyChar: WideChar; Shift: TShiftState);
+    { Framework-independent cursor switch used by MouseMove / DoMouseLeave. }
+    procedure SetTreeCursor(const ACursor: TCursor);
+    { Converts a control-local position to screen coordinates for popup
+      anchoring (LocalToScreen under FMX, ClientToScreen under the VCL). }
+    function PointerToScreen(const ALocalPos: TPointF): TPointF;
+    { Copies the selected rows to the clipboard through the framework service. }
+    procedure CopyTextToClipboard(const AText: string);
+    { ---- VCL host layer ---------------------------------------------------- }
+    { The VCL delivers input through window messages instead of virtual }
+    { TControl methods. These handlers translate the messages and forward }
+    { everything into the shared pointer / key pipeline above.           }
+    {$IFDEF SKVT_VCL}
+    procedure WMLButtonDown(var Message: TWMLButtonDown); message WM_LBUTTONDOWN;
+    procedure WMRButtonDown(var Message: TWMRButtonDown); message WM_RBUTTONDOWN;
+    procedure WMMButtonDown(var Message: TWMMButtonDown); message WM_MBUTTONDOWN;
+    procedure WMLButtonDblClk(var Message: TWMLButtonDown); message WM_LBUTTONDBLCLK;
+    procedure WMMouseMove(var Message: TWMMouseMove); message WM_MOUSEMOVE;
+    procedure WMLButtonUp(var Message: TWMLButtonUp); message WM_LBUTTONUP;
+    procedure WMRButtonUp(var Message: TWMRButtonUp); message WM_RBUTTONUP;
+    procedure WMMButtonUp(var Message: TWMMButtonUp); message WM_MBUTTONUP;
+    procedure WMMouseWheel(var Message: TWMMouseWheel); message WM_MOUSEWHEEL;
+    procedure CMMouseLeave(var Message: TMessage); message CM_MOUSELEAVE;
+    procedure WMGetDlgCode(var Message: TWMGetDlgCode); message WM_GETDLGCODE;
+    { VCL key override: translates VK_* codes into the shared pipeline. }
+    procedure KeyDown(var Key: Word; Shift: TShiftState); override;
+    { VCL drag & drop hook of the external FMX-style integration. }
+    procedure DragOver(Source: TObject; X, Y: Integer; State: TDragState; var Accept: Boolean); override;
+    procedure DragDrop(Source: TObject; X, Y: Integer); override;
+    {$ENDIF}
   protected
     // --- TSkiaCustomThreadedBase hooks ------------------------------------------
     procedure UpdateLogic(const DeltaTime: Double); override;
@@ -1067,7 +1335,8 @@ type
     procedure Draw(const ACanvas: ISkCanvas; const ADest: TRectF; const AOpacity: Single); override;
     procedure Resize; override;
     procedure Loaded; override;
-    // --- TControl overrides ------------------------------------------------------
+    // --- TControl overrides (FMX) ----------------------------------------------
+    {$IFDEF SKVT_FMX}
     procedure MouseDown(Button: TMouseButton; Shift: TShiftState; X, Y: Single); override;
     procedure MouseMove(Shift: TShiftState; X, Y: Single); override;
     procedure MouseUp(Button: TMouseButton; Shift: TShiftState; X, Y: Single); override;
@@ -1076,6 +1345,7 @@ type
     procedure KeyDown(var Key: Word; var KeyChar: WideChar; Shift: TShiftState); override;
     procedure DragOver(const Data: TDragObject; const Point: TPointF; var Operation: TDragOperation); override;
     procedure DragDrop(const Data: TDragObject; const Point: TPointF); override;
+    {$ENDIF}
   public
     constructor Create(AOwner: TComponent); override;
     destructor Destroy; override;
@@ -1193,6 +1463,11 @@ type
     property Filtered[ANode: PVirtualNode]: Boolean read GetFiltered;
     { True while the coDropDown popup is open. Read-only at runtime. }
     property ComboPopupVisible: Boolean read FComboVisible;
+    { Row / column of the last right click reported through OnNodeContextPopup;
+      menu item click handlers use them instead of caching node pointers. The
+      column is -1 when the click landed on the free area. }
+    property ContextNode: PVirtualNode read FContextNode;
+    property ContextColumn: Integer read FContextColumn;
   published
     { -- layout and options ------------------------------------------------------- }
     property Align;
@@ -1215,6 +1490,24 @@ type
       horizontally (main column first). 0 disables pinning. }
     property FixedColumns: Integer read FFixedColumns write SetFixedColumns default 0;
     property HotTrack: Boolean read FHotTrack write SetHotTrack default True;
+    { Selects which visual parts (background / border / font per element plus }
+    { expander and check glyph) react to hovering while HotTrack is on. The   }
+    { default highlights borders and fonts but never fills a background over  }
+    { the hovered text.                                                       }
+    property HotTrackParts: TSkHotTrackParts read FHotTrackParts write SetHotTrackParts
+      default [htpCellBorder, htpCellFont, htpHeaderBorder, htpHeaderFont, htpFooterBorder, htpFooterFont, htpExpander, htpCheck];
+    { Custom Skia hints: which hover targets show a tooltip panel. The default }
+    { shows hints for truncated cells, headers and scrollbar tick captions.    }
+    property HintOptions: TSkHintOptions read FHintOptions write SetHintOptions
+      default [hoShowHints, hoTruncatedOnly, hoHeaderHints, hoTrackTicks];
+    { Reveal animation of the hint panel; reuses the add-node effect enum. }
+    property HintEffect: TSkiaTreeAddNodeEffect read FHintEffect write SetHintEffect default aeSlideIn;
+    { Seconds the cursor must rest on a target before the hint appears. }
+    property HintDelay: Single read FHintDelay write SetHintDelay;
+    { Seconds the reveal animation takes to complete. }
+    property HintAnimDuration: Single read FHintAnimDuration write SetHintAnimDuration;
+    { Maximum panel width before the text wraps into multiple lines. }
+    property HintMaxWidth: Single read FHintMaxWidth write SetHintMaxWidth;
     property IndentWidth: Single read FIndentWidth write SetIndentWidth;
     property MainColumn: Integer read FMainColumn write SetMainColumn default 0;
     property MultiSelect: Boolean read FMultiSelect write SetMultiSelect default False;
@@ -1226,13 +1519,18 @@ type
     property ShowFooter: Boolean read FShowFooter write SetShowFooter default False;
     property ShowScrollBars: Boolean read FShowScrollBars write SetShowScrollBars default True;
     property ShowTreeLines: Boolean read FShowTreeLines write SetShowTreeLines default True;
+    {$IFDEF SKVT_FMX}
     property TabOrder;
+    {$ENDIF}
     property Theme: TSkiaTreeTheme read FTheme write SetTheme default sttDark;
     property TreeLineWidth: Single read FTreeLineWidth write SetTreeLineWidth;
     property TreeLineStyle: TSkiaTreeLineStyle read FTreeLineStyle write SetTreeLineStyle default tlsSolid;
     property Visible;
     { Current filter; setting it re-evaluates every node and rebuilds. }
     property FilterText: string read FFilterText write SetFilterText;
+    { How the active FilterText treats non-matching nodes: hiding them }
+    { (default) or highlighting matches while everything stays visible. }
+    property FilterMode: TSkFilterMode read FFilterMode write SetFilterMode default fmHideNonMatching;
 
     { -- events --------------------------------------------------------------------- }
     property OnInitNode: TSkiaTreeInitNodeEvent read FOnInitNode write FOnInitNode;
@@ -1282,6 +1580,15 @@ type
     property OnGetSparkline: TSkiaTreeGetSparklineEvent read FOnGetSparkline write FOnGetSparkline;
     property OnCellButtonClick: TSkiaTreeCellButtonClickEvent read FOnCellButtonClick write FOnCellButtonClick;
     property OnCellButtonHot: TSkiaTreeCellButtonHotEvent read FOnCellButtonHot write FOnCellButtonHot;
+    { Custom hints: override or veto the tooltip text of the hovered cell, }
+    { header, footer or scrollbar tick (ANode = nil for header / footer).  }
+    property OnGetHint: TSkGetHintEvent read FOnGetHint write FOnGetHint;
+    { Right-click hook for caller-provided menus (TPopupMenu, skia-circlepopup,
+      SkiaCubesPopup, ...). The tree never renders its own row popup; it only
+      resolves the hit, focuses the row and hands the screen position over.
+      On a column header the built-in visibility menu still opens when the
+      handler leaves AHandled False. }
+    property OnNodeContextPopup: TSkNodeContextPopupEvent read FOnNodeContextPopup write FOnNodeContextPopup;
   end;
 
 implementation
@@ -1429,6 +1736,25 @@ begin
   FText := $FFD8DAE3;
   FTextDisabled := $FF6B6E7B;
   FTreeLine := $FF3A3A49;
+  // Per-element hot colors derived from the aqua HotTrackColor of the dark
+  // preset: backgrounds translucent, borders half opaque, fonts bright.
+  FRowHotBackground := $3300FFFF;
+  FRowHotBorder := $8C00FFFF;
+  FRowHotText := $FF9FF7FF;
+  FCellHotBackground := $2600FFFF;
+  FCellHotBorder := $B300FFFF;
+  FCellHotText := $FF9FF7FF;
+  FHeaderHotBackground := $2600FFFF;
+  FHeaderHotBorder := $8C00FFFF;
+  FHeaderHotText := $FF9FF7FF;
+  FFooterHotBackground := $2600FFFF;
+  FFooterHotBorder := $8C00FFFF;
+  FFooterHotText := $FF9FF7FF;
+  // Hint panel defaults (dark theme); HintBorder = 0 is the sentinel for the
+  // active hot border color of the hovered area.
+  FHintBackground := $FF20202A;
+  FHintBorder := 0;
+  FHintText := $FFF2F4FF;
 end;
 
 procedure TSkiaTreeColors.Assign(ASource: TPersistent);
@@ -1445,17 +1771,32 @@ begin
       ArrowExpandedColor := LSource.ArrowExpandedColor;
       ArrowHotColor := LSource.ArrowHotColor;
       Background := LSource.Background;
+      CellHotBackground := LSource.CellHotBackground;
+      CellHotBorder := LSource.CellHotBorder;
+      CellHotText := LSource.CellHotText;
       CheckMark := LSource.CheckMark;
       FocusBorderColor := LSource.FocusBorderColor;
+      FooterHotBackground := LSource.FooterHotBackground;
+      FooterHotBorder := LSource.FooterHotBorder;
+      FooterHotText := LSource.FooterHotText;
       GridLine := LSource.GridLine;
       HeaderBackground := LSource.HeaderBackground;
       HeaderBorder := LSource.HeaderBorder;
       HeaderHot := LSource.HeaderHot;
+      HeaderHotBackground := LSource.HeaderHotBackground;
+      HeaderHotBorder := LSource.HeaderHotBorder;
+      HeaderHotText := LSource.HeaderHotText;
       HeaderText := LSource.HeaderText;
+      HintBackground := LSource.HintBackground;
+      HintBorder := LSource.HintBorder;
+      HintText := LSource.HintText;
       HotTrackColor := LSource.HotTrackColor;
       Row := LSource.Row;
       RowAlternate := LSource.RowAlternate;
       RowHot := LSource.RowHot;
+      RowHotBackground := LSource.RowHotBackground;
+      RowHotBorder := LSource.RowHotBorder;
+      RowHotText := LSource.RowHotText;
       RowSelected := LSource.RowSelected;
       ScrollBar := LSource.ScrollBar;
       ScrollBarHot := LSource.ScrollBarHot;
@@ -1529,6 +1870,21 @@ begin
   SetColor(FBackground, AValue);
 end;
 
+procedure TSkiaTreeColors.SetCellHotBackground(const AValue: TAlphaColor);
+begin
+  SetColor(FCellHotBackground, AValue);
+end;
+
+procedure TSkiaTreeColors.SetCellHotBorder(const AValue: TAlphaColor);
+begin
+  SetColor(FCellHotBorder, AValue);
+end;
+
+procedure TSkiaTreeColors.SetCellHotText(const AValue: TAlphaColor);
+begin
+  SetColor(FCellHotText, AValue);
+end;
+
 procedure TSkiaTreeColors.SetCheckMark(const AValue: TAlphaColor);
 begin
   SetColor(FCheckMark, AValue);
@@ -1537,6 +1893,21 @@ end;
 procedure TSkiaTreeColors.SetFocusBorderColor(const AValue: TAlphaColor);
 begin
   SetColor(FFocusBorderColor, AValue);
+end;
+
+procedure TSkiaTreeColors.SetFooterHotBackground(const AValue: TAlphaColor);
+begin
+  SetColor(FFooterHotBackground, AValue);
+end;
+
+procedure TSkiaTreeColors.SetFooterHotBorder(const AValue: TAlphaColor);
+begin
+  SetColor(FFooterHotBorder, AValue);
+end;
+
+procedure TSkiaTreeColors.SetFooterHotText(const AValue: TAlphaColor);
+begin
+  SetColor(FFooterHotText, AValue);
 end;
 
 procedure TSkiaTreeColors.SetGridLine(const AValue: TAlphaColor);
@@ -1559,9 +1930,39 @@ begin
   SetColor(FHeaderHot, AValue);
 end;
 
+procedure TSkiaTreeColors.SetHeaderHotBackground(const AValue: TAlphaColor);
+begin
+  SetColor(FHeaderHotBackground, AValue);
+end;
+
+procedure TSkiaTreeColors.SetHeaderHotBorder(const AValue: TAlphaColor);
+begin
+  SetColor(FHeaderHotBorder, AValue);
+end;
+
+procedure TSkiaTreeColors.SetHeaderHotText(const AValue: TAlphaColor);
+begin
+  SetColor(FHeaderHotText, AValue);
+end;
+
 procedure TSkiaTreeColors.SetHeaderText(const AValue: TAlphaColor);
 begin
   SetColor(FHeaderText, AValue);
+end;
+
+procedure TSkiaTreeColors.SetHintBackground(const AValue: TAlphaColor);
+begin
+  SetColor(FHintBackground, AValue);
+end;
+
+procedure TSkiaTreeColors.SetHintBorder(const AValue: TAlphaColor);
+begin
+  SetColor(FHintBorder, AValue);
+end;
+
+procedure TSkiaTreeColors.SetHintText(const AValue: TAlphaColor);
+begin
+  SetColor(FHintText, AValue);
 end;
 
 procedure TSkiaTreeColors.SetHotTrackColor(const AValue: TAlphaColor);
@@ -1582,6 +1983,21 @@ end;
 procedure TSkiaTreeColors.SetRowHot(const AValue: TAlphaColor);
 begin
   SetColor(FRowHot, AValue);
+end;
+
+procedure TSkiaTreeColors.SetRowHotBackground(const AValue: TAlphaColor);
+begin
+  SetColor(FRowHotBackground, AValue);
+end;
+
+procedure TSkiaTreeColors.SetRowHotBorder(const AValue: TAlphaColor);
+begin
+  SetColor(FRowHotBorder, AValue);
+end;
+
+procedure TSkiaTreeColors.SetRowHotText(const AValue: TAlphaColor);
+begin
+  SetColor(FRowHotText, AValue);
 end;
 
 procedure TSkiaTreeColors.SetRowSelected(const AValue: TAlphaColor);
@@ -2108,7 +2524,9 @@ begin
   // The control must be interactive: keyboard input, mouse wheel and mouse
   // events should work without any focus tricks on the hosting form.
   CanFocus := True;
+  {$IFDEF SKVT_FMX}
   HitTest := True;
+  {$ENDIF}
   // The worker thread repaints everything every frame - do not keep the
   // raster cache alive between paints.
   DrawCacheKind := TSkDrawCacheKind.Never;
@@ -2146,7 +2564,28 @@ begin
   FFooterHeight := 26;
   FFixedColumns := 0;
   FFilterText := '';
+  FFilterMode := fmHideNonMatching;
   FHotTrack := True;
+  // Default hot configuration: borders and fonts light up, backgrounds stay
+  // untouched so the hovered text remains fully readable.
+  FHotTrackParts := [htpCellBorder, htpCellFont, htpHeaderBorder, htpHeaderFont,
+    htpFooterBorder, htpFooterFont, htpExpander, htpCheck];
+  // Custom hint defaults: truncated cells, headers and tick captions get a
+  // slide-in panel after a short hover dwell.
+  FHintOptions := [hoShowHints, hoTruncatedOnly, hoHeaderHints, hoTrackTicks];
+  FHintEffect := aeSlideIn;
+  FHintDelay := 0.45;
+  FHintAnimDuration := 0.18;
+  FHintMaxWidth := 340;
+  FHint.Target := htNone;
+  FHint.Node := nil;
+  FHint.Column := -1;
+  FHint.Anchor := PointF(0, 0);
+  FHint.Text := '';
+  FHint.BorderColor := 0;
+  FHint.StartStamp := 0;
+  FHint.RevealStamp := -1;
+  FHint.Shown := False;
   FHotColumnIndex := -1;
   FHotInToggle := False;
   FHotInCheck := False;
@@ -2165,6 +2604,9 @@ begin
   FComboHotIndex := -1;
   FComboWasCaptured := False;
   FHotCellPartIndex := -1;
+  // Context popup state: no right click seen yet.
+  FContextNode := nil;
+  FContextColumn := -1;
   FLastMousePos := PointF(-10000, -10000);
   FLastClickNode := nil;
   FLastClickColumn := -1;
@@ -2204,9 +2646,17 @@ begin
   FColors := TSkiaTreeColors.Create(Self);
   FEffects := TSkiaTreeEffectsOptions.Create(Self);
   FHeaderFont := TFont.Create;
+  {$IFDEF SKVT_FMX}
   FHeaderFont.Family := '';
+  {$ELSE}
+  FHeaderFont.Name := '';
+  {$ENDIF}
   FHeaderFont.Size := 0; // 0 = follow the tree font in AllocateFonts
+  {$IFDEF SKVT_FMX}
   FHeaderFont.OnChanged := HeaderFontChanged;
+  {$ELSE}
+  FHeaderFont.OnChange := HeaderFontChanged;
+  {$ENDIF}
 
   // Hidden root node owning all top level nodes
   FRoot := AllocateNode;
@@ -2276,16 +2726,23 @@ end;
 { -------------------------------------------------------------------------- }
 
 { Any state change ends here. Marks a frame as required and wakes the }
-{ worker thread (the wake also restores Active while batching).        }
+{ worker thread (the wake also restores Active while batching). Every }
+{ change is also user activity, so the adaptive frame-rate controller }
+{ stays in the ActiveTargetFPS band while anything happens on screen.  }
 procedure TSkiaVirtualTree.VisualChanged;
 begin
   if (csDestroying in ComponentState) or FShuttingDown then
     Exit;
   FNeedsRepaint := True;
+  NotifyActivity;
   if FUpdateCount = 0 then
     RequestRender
   else
-    FWakeEvent.SetEvent; // batched changes repaint when EndUpdate runs
+  begin
+    // Batched changes keep the worker awake until EndUpdate runs; the event
+    // alone is enough there, EndUpdate issues the full repaint request.
+    FWakeEvent.SetEvent;
+  end;
 end;
 { Ensures the base worker thread is running, marks a frame as required }
 { and wakes a parked worker. Safe from any thread (wakes nothing while }
@@ -2299,6 +2756,50 @@ begin
     Active := True;
   if FWakeEvent <> nil then
     FWakeEvent.SetEvent;
+  // A state change must reach the screen without waiting for the next mouse
+  // move: ask the UI thread to composite the snapshot the worker is about to
+  // produce. Queued while the caller is a worker thread, direct otherwise.
+  QueueRedraw;
+end;
+
+{ Composite request for the UI thread. TThread.Queue is safe from the main
+  thread as well, but calling Redraw directly avoids one message-loop hop
+  and guarantees the refresh happens inside the current UI operation. Under
+  FMX the additional InvalidateRect(LocalRect) makes the platform composite
+  the region even when Redraw alone would be swallowed by a coalescing paint
+  message, so changes like Clear Bookmarks appear without any mouse move.
+  The VCL has no InvalidateRect(LocalRect) on TControl, so it invalidates
+  the whole control instead. }
+procedure TSkiaVirtualTree.QueueRedraw;
+begin
+  if (csDestroying in ComponentState) or FShuttingDown then
+    Exit;
+  if TThread.CurrentThread.ThreadID = MainThreadID then
+  begin
+    if not (csDestroying in ComponentState) then
+    begin
+      Redraw;
+      {$IFDEF SKVT_FMX}
+      InvalidateRect(LocalRect);
+      {$ELSE}
+      Invalidate;
+      {$ENDIF}
+    end
+  end
+  else
+    TThread.Queue(nil,
+      procedure
+      begin
+        if (not (csDestroying in ComponentState)) and (not FShuttingDown) then
+        begin
+          Redraw;
+          {$IFDEF SKVT_FMX}
+          InvalidateRect(LocalRect);
+          {$ELSE}
+          Invalidate;
+          {$ENDIF}
+        end
+      end);
 end;
 
 { Queued on the main thread by RenderEffect once a frame finished with }
@@ -2335,8 +2836,10 @@ begin
 end;
 
 { Base hook: runs on the worker thread. Paints one frame of the tree. }
-{ When nothing needs a following frame the worker parks on FWakeEvent }
-{ inside this call - that wait is the 0% idle state.                  }
+{ The worker parks on FWakeEvent only when the painted frame is complete, }
+{ no animation is running and no further frame was requested in the }
+{ meantime; that wait is the 0% idle state. The event is auto-reset, so a }
+{ RequestRender arriving during the wait releases exactly one loop pass. }
 procedure TSkiaVirtualTree.RenderEffect(const ACanvas: ISkCanvas; const ADest: TRectF; const ATime: Double);
 begin
   if FShuttingDown then
@@ -2350,12 +2853,16 @@ begin
     FTreeLock.Leave;
   end;
 
-  // Once the frame is painted and no animation is running, park the worker
-  // thread on FWakeEvent (0.0% CPU). Any VisualChanged / Resize / Mouse / Key
-  // event calls RequestRender -> FWakeEvent.SetEvent and wakes it immediately.
+  // Park only when everything has settled. FNeedsRepaint was cleared inside
+  // the lock; a VisualChanged/RequestRender that ran after the paint still
+  // sees FNeedsRepaint = True here (it re-sets the flag before waking), so
+  // the wait is skipped and the fresh state is painted in the next pass.
   if (not FNeedsRepaint) and (not AnimationsActive) and (not FShuttingDown) then
   begin
     FWakeEvent.WaitFor(INFINITE);
+    // The wake promised a frame; make sure the pass that follows paints even
+    // if the requester only set the event without touching FNeedsRepaint.
+    FNeedsRepaint := True;
   end;
 end;
 
@@ -2376,17 +2883,32 @@ begin
       FColors.ArrowExpandedColor := $FF20242E;
       FColors.ArrowHotColor := $FF2F6BFF;
       FColors.Background := $FFF6F7FA;
+      FColors.CellHotBackground := $1A2F6BFF;
+      FColors.CellHotBorder := $802F6BFF;
+      FColors.CellHotText := $FF1B4FD8;
       FColors.CheckMark := $FF2F6BFF;
       FColors.FocusBorderColor := $FF2F6BFF;
+      FColors.FooterHotBackground := $142F6BFF;
+      FColors.FooterHotBorder := $662F6BFF;
+      FColors.FooterHotText := $FF1B4FD8;
       FColors.GridLine := $FFE3E6EC;
       FColors.HeaderBackground := $FFECEEF3;
       FColors.HeaderBorder := $FFD6DAE3;
       FColors.HeaderHot := $FFE2E6EF;
+      FColors.HeaderHotBackground := $142F6BFF;
+      FColors.HeaderHotBorder := $662F6BFF;
+      FColors.HeaderHotText := $FF1B4FD8;
       FColors.HeaderText := $FF3A4152;
+      FColors.HintBackground := $FFFFFFFF;
+      FColors.HintBorder := 0;
+      FColors.HintText := $FF20242E;
       FColors.HotTrackColor := $662F6BFF;
       FColors.Row := $FFFFFFFF;
       FColors.RowAlternate := $FFEFF1F6;
       FColors.RowHot := $FFE9EDF5;
+      FColors.RowHotBackground := $142F6BFF;
+      FColors.RowHotBorder := $662F6BFF;
+      FColors.RowHotText := $FF1B4FD8;
       FColors.RowSelected := $FFD6E2FA;
       FColors.ScrollBar := $FF9CA3AF;
       FColors.ScrollBarHot := $FF6C7482;
@@ -2402,17 +2924,32 @@ begin
       FColors.ArrowExpandedColor := $FFD8DAE3;
       FColors.ArrowHotColor := $FF5B8CFF;
       FColors.Background := $FF17171F;
+      FColors.CellHotBackground := $2600FFFF;
+      FColors.CellHotBorder := $B300FFFF;
+      FColors.CellHotText := $FF9FF7FF;
       FColors.CheckMark := $FF5B8CFF;
       FColors.FocusBorderColor := $FF5B8CFF;
+      FColors.FooterHotBackground := $2600FFFF;
+      FColors.FooterHotBorder := $8C00FFFF;
+      FColors.FooterHotText := $FF9FF7FF;
       FColors.GridLine := $FF262631;
       FColors.HeaderBackground := $FF121218;
       FColors.HeaderBorder := $FF33333F;
       FColors.HeaderHot := $FF262631;
+      FColors.HeaderHotBackground := $2600FFFF;
+      FColors.HeaderHotBorder := $8C00FFFF;
+      FColors.HeaderHotText := $FF9FF7FF;
       FColors.HeaderText := $FFB9BCC9;
+      FColors.HintBackground := $FF20202A;
+      FColors.HintBorder := 0;
+      FColors.HintText := $FFF2F4FF;
       FColors.HotTrackColor := $6600FFFF;
       FColors.Row := $FF1D1D27;
       FColors.RowAlternate := $FF21212C;
       FColors.RowHot := $FF292936;
+      FColors.RowHotBackground := $3300FFFF;
+      FColors.RowHotBorder := $8C00FFFF;
+      FColors.RowHotText := $FF9FF7FF;
       FColors.RowSelected := $FF2E3A55;
       FColors.ScrollBar := $FF8A8A99;
       FColors.ScrollBarHot := $FFB0B0BC;
@@ -2469,10 +3006,17 @@ begin
     LSize := FHeaderFont.Size
   else
     LSize := FFontSize;
+  {$IFDEF SKVT_FMX}
   if (FHeaderFont <> nil) and (FHeaderFont.Family <> '') then
     LName := FHeaderFont.Family
   else
     LName := FFontName;
+  {$ELSE}
+  if (FHeaderFont <> nil) and (FHeaderFont.Name <> '') then
+    LName := FHeaderFont.Name
+  else
+    LName := FFontName;
+  {$ENDIF}
   FSkHeaderFont := TSkFont.Create(TSkTypeface.MakeFromName(LName, SkFontStyleNormal), LSize);
   FSkHeaderFont.Embolden := True; // synthetic bold for header captions
   FSkHeaderFont.GetMetrics(LMetrics);
@@ -2622,6 +3166,63 @@ begin
   end;
 end;
 
+procedure TSkiaVirtualTree.SetHotTrackParts(const AValue: TSkHotTrackParts);
+begin
+  if FHotTrackParts <> AValue then
+  begin
+    FHotTrackParts := AValue;
+    VisualChanged;
+  end;
+end;
+
+procedure TSkiaVirtualTree.SetHintOptions(const AValue: TSkHintOptions);
+begin
+  if FHintOptions <> AValue then
+  begin
+    FHintOptions := AValue;
+    // Switching hints off must remove a panel that is already on screen.
+    if not (hoShowHints in FHintOptions) then
+      ResetHint;
+    VisualChanged;
+  end;
+end;
+
+procedure TSkiaVirtualTree.SetHintEffect(const AValue: TSkiaTreeAddNodeEffect);
+begin
+  if FHintEffect <> AValue then
+  begin
+    FHintEffect := AValue;
+    VisualChanged;
+  end;
+end;
+
+procedure TSkiaVirtualTree.SetHintDelay(const AValue: Single);
+begin
+  if not SameValue(FHintDelay, AValue) then
+  begin
+    FHintDelay := EnsureRange(AValue, 0, 5);
+    VisualChanged;
+  end;
+end;
+
+procedure TSkiaVirtualTree.SetHintAnimDuration(const AValue: Single);
+begin
+  if not SameValue(FHintAnimDuration, AValue) then
+  begin
+    FHintAnimDuration := EnsureRange(AValue, 0.02, 4);
+    VisualChanged;
+  end;
+end;
+
+procedure TSkiaVirtualTree.SetHintMaxWidth(const AValue: Single);
+begin
+  if not SameValue(FHintMaxWidth, AValue) then
+  begin
+    FHintMaxWidth := EnsureRange(AValue, 60, 2000);
+    VisualChanged;
+  end;
+end;
+
 procedure TSkiaVirtualTree.SetFixedColumns(const AValue: Integer);
 begin
   if FFixedColumns <> AValue then
@@ -2654,15 +3255,15 @@ var
   function Matches(ANode: PVirtualNode): Boolean;
   var
     LInclude: Boolean;
-    LText: string;
   begin
     if FFilterText = '' then
       Exit(True);
     if Assigned(FOnFilterNode) then
     begin
       LInclude := False;
-      LText := GetNodeText(ANode, FMainColumn);
-      FOnFilterNode(Self, ANode, LText, LInclude);
+      // The handler must receive the active FilterText; passing the node's
+      // own text would compare it against itself and never hide a row.
+      FOnFilterNode(Self, ANode, FFilterText, LInclude);
       Exit(LInclude);
     end;
     // Default matcher: case-insensitive substring over the main column.
@@ -2687,7 +3288,10 @@ var
     end;
     AChildMatched := LAnyChild;
     Result := LSelfMatch or LAnyChild;
-    if (FFilterText <> '') and (not Result) then
+    // vsFiltered folds the node away, but only in fmHideNonMatching mode with
+    // an active filter text. fmHighlight keeps every row visible and relies
+    // on vsMatched alone, so vsFiltered is always removed there.
+    if (FFilterMode = fmHideNonMatching) and (FFilterText <> '') and (not Result) then
       Include(ANode.States, vsFiltered)
     else
       Exclude(ANode.States, vsFiltered);
@@ -2726,6 +3330,19 @@ begin
     VisualChanged;
   end;
 end;
+{ Switching the mode re-runs the whole filter pass so the vsFiltered flags of }
+{ the previous mode are recomputed immediately, and marks the scene as busy so }
+{ AdaptiveFPS keeps the active frame rate while the change animates on screen. }
+procedure TSkiaVirtualTree.SetFilterMode(const AValue: TSkFilterMode);
+begin
+  if FFilterMode <> AValue then
+  begin
+    FFilterMode := AValue;
+    ApplyFilterInternal;
+    VisualChanged;
+    NotifyActivity;
+  end;
+end;
 { Public entry points: re-apply the filter criteria on demand. }
 procedure TSkiaVirtualTree.ApplyFilter(const AFilterText: string);
 begin
@@ -2733,6 +3350,7 @@ begin
     FFilterText := AFilterText;
   ApplyFilterInternal;
   VisualChanged;
+  NotifyActivity;
 end;
 
 procedure TSkiaVirtualTree.ClearFilter;
@@ -2741,6 +3359,7 @@ begin
     FFilterText := '';
   ApplyFilterInternal;
   VisualChanged;
+  NotifyActivity;
 end;
 
 procedure TSkiaVirtualTree.SetMainColumn(const AValue: Integer);
@@ -2780,6 +3399,7 @@ begin
     FReadOnly := AValue;
     if FReadOnly and IsEditorActive then
       CommitEditor(True);
+    VisualChanged;
   end;
 end;
 
@@ -2822,7 +3442,10 @@ end;
 procedure TSkiaVirtualTree.SetAllowKeyDelete(const AValue: Boolean);
 begin
   if FAllowKeyDelete <> AValue then
+  begin
     FAllowKeyDelete := AValue;
+    VisualChanged;
+  end;
 end;
 
 procedure TSkiaVirtualTree.SetArrowSize(const AValue: Single);
@@ -2837,7 +3460,10 @@ end;
 procedure TSkiaVirtualTree.SetAutoSort(const AValue: Boolean);
 begin
   if FAutoSort <> AValue then
+  begin
     FAutoSort := AValue;
+    VisualChanged;
+  end;
 end;
 
 procedure TSkiaVirtualTree.SetIndentWidth(const AValue: Single);
@@ -3397,7 +4023,13 @@ begin
     aeSlideIn:
       begin
         ANode.AnimProgress := 0;
-        ANode.OffsetY := 16;
+        // Sub-nodes inserted under an expanded parent glide in from below;
+        // root level nodes keep a small vertical travel as well so both
+        // directions of the slide stay visible.
+        if (ANode.Parent <> nil) and (ANode.Parent <> FRoot) then
+          ANode.OffsetY := 26
+        else
+          ANode.OffsetY := 16;
       end;
     aePopScale:
       begin
@@ -3649,6 +4281,22 @@ begin
     Exit;
   if IsEditorActive then
     CommitEditor(True);
+  // The whole tree below FRoot is about to be discarded, so every internal
+  // pointer into it is reset once here instead of per node: selection, focus,
+  // hot, anchor, last click, drag state, expand animation, combo popup. The
+  // per-node DetachNodeState scan (quadratic in the selection bookkeeping)
+  // becomes unnecessary because no pointer survives the loop below.
+  ClearSelection;
+  FFocusedNode := nil;
+  FHotNode := nil;
+  FAnchorNode := nil;
+  FLastClickNode := nil;
+  FLastClickColumn := -1;
+  FDragNode := nil;
+  FDragTargetNode := nil;
+  FExpandAnim.Active := False;
+  FExpandAnim.Node := nil;
+  FExpandAnim.Image := nil;
   // The combo popup cannot outlive the tree content it points at.
   if FComboVisible then
   begin
@@ -3663,23 +4311,20 @@ begin
   try
     LEffect := FEffects.ClearEffect;
     LDeleteEffect := deNone;
-    // The active delete effect drives the clear visuals too, so the effect
-    // currently selected for deletes (dust by default) also plays on Clear.
-    // The legacy clear-effect mapping only applies when no delete effect is
-    // active; ceNone still opts out of any clear animation.
-    if FEffects.DeleteEffect <> deNone then
-      LDeleteEffect := FEffects.DeleteEffect
-    else
-      case LEffect of
-        ceFadeOut:
-          LDeleteEffect := deFadeOut;
-        ceSlideAway:
-          LDeleteEffect := deSlideAway;
-        cePixelSandFall:
-          LDeleteEffect := dePixelSandFall;
-        ceShatter:
-          LDeleteEffect := deShatter;
-      end;
+    // The clear effect alone decides which animation plays on Clear; the
+    // delete effect configured for single-row deletes has no say here.
+    case LEffect of
+      ceFadeOut:
+        LDeleteEffect := deFadeOut;
+      ceSlideAway:
+        LDeleteEffect := deSlideAway;
+      cePixelSandFall:
+        LDeleteEffect := dePixelSandFall;
+      ceShatter:
+        LDeleteEffect := deShatter;
+      ceDustDisintegrate:
+        LDeleteEffect := deDustDisintegrate;
+    end;
     if (LEffect <> ceNone) and (LDeleteEffect <> deNone) and (FUpdateCount = 0) and (not (csDesigning in ComponentState)) and (Height > ContentTop + 2) and (Width > 2) then
     begin
       // Fire the effect on every row currently visible in the viewport (not
@@ -3714,14 +4359,16 @@ begin
       end;
     end;
 
-    // Free every node but keep the hidden root alive. UnlinkNode changes
-    // FRoot.FirstChild, so the chain must be walked with captured locals.
+    // Free every node but keep the hidden root alive. The whole child chain
+    // is discarded in one linear pass: FreeSubtree releases each subtree
+    // (OnFreeNode + Finalize) while the next sibling is captured beforehand.
+    // UnlinkNode / ReindexChildren are deliberately skipped - they would
+    // renumber all remaining siblings per node (O(n^2) with 50,000 root
+    // children) although the parent links become irrelevant right after.
     LChild := FRoot.FirstChild;
     while LChild <> nil do
     begin
       LNext := LChild.NextSibling;
-      DetachNodeState(LChild);
-      UnlinkNode(LChild);
       FreeSubtree(LChild);
       LChild := LNext;
     end;
@@ -3730,10 +4377,6 @@ begin
     FRoot.TotalHeight := 0;
     FRoot.FirstChild := nil;
     FRoot.LastChild := nil;
-    ClearSelection;
-    FFocusedNode := nil;
-    FHotNode := nil;
-    FAnchorNode := nil;
     FStructureDirty := False;
     RebuildVisibleCache;
     FScrollX := 0;
@@ -3742,7 +4385,6 @@ begin
     FTargetScrollY := 0;
     FScrollVelX := 0;
     FScrollVelY := 0;
-    FExpandAnim.Active := False;
   finally
     FTreeLock.Leave;
   end;
@@ -4787,6 +5429,7 @@ begin
     FTreeLock.Leave;
   end;
   VisualChanged;
+  NotifyActivity;
 end;
 
 procedure TSkiaVirtualTree.ClearBookmarks;
@@ -4820,8 +5463,11 @@ begin
   finally
     FTreeLock.Leave;
   end;
-  if LChanged then
-    VisualChanged;
+  // Always request a repaint: even without a changed bookmark the scrollbar
+  // marker cache and any stale hint state must be rebuilt, and the request
+  // itself is a no-op when nothing visible depends on it.
+  VisualChanged;
+  NotifyActivity;
 end;
 
 procedure TSkiaVirtualTree.JumpToNextBookmark(ABackward: Boolean);
@@ -4849,6 +5495,7 @@ begin
         SetFocusedNode(LNode);
         ScrollIntoView(LNode, False);
         VisualChanged;
+        NotifyActivity;
         Exit;
       end;
     end;
@@ -5393,7 +6040,7 @@ end;
 { Mouse input                                                                 }
 { -------------------------------------------------------------------------- }
 
-procedure TSkiaVirtualTree.MouseDown(Button: TMouseButton; Shift: TShiftState; X, Y: Single);
+procedure TSkiaVirtualTree.HandlePointerDown(Button: TMouseButton; Shift: TShiftState; X, Y: Single);
 var
   LNode: PVirtualNode;
   LColumn: Integer;
@@ -5403,11 +6050,15 @@ var
   LIndex: Integer;
   LAccept, LOnEdge: Boolean;
 begin
-  inherited MouseDown(Button, Shift, X, Y);
   if not Enabled then
     Exit;
+  {$IFDEF SKVT_FMX}
   if CanFocus and (not IsFocused) then
     SetFocus;
+  {$ELSE}
+  if CanFocus and (not Focused) then
+    SetFocus;
+  {$ENDIF}
   FTreeLock.Enter;
   try
     // 0) The header visibility popup swallows every click while open.
@@ -5455,6 +6106,9 @@ begin
     FMouseIsDown := (Button = TMouseButton.mbLeft);
     FMouseDownPos := PointF(X, Y);
     FLastMousePos := PointF(X, Y);
+    // Any click dismisses the hint immediately; a press can also start a
+    // completely different interaction, so the delay timer must restart.
+    ResetHint;
 
     // 1) Overlay scrollbars have priority over everything else.
     FBarDragKind := bkNone;
@@ -5488,21 +6142,45 @@ begin
         LNode := FTrackTicks[LIndex].Node;
         SetFocusedNode(LNode);
         ScrollIntoView(LNode, False);
+        VisualChanged;
         Exit;
       end;
     end;
 
     // 2) Header interactions: column press, resize and reorder. A right
-    //    click anywhere in the header opens the column-visibility popup.
+    //    click anywhere in the header opens the column-visibility popup
+    //    unless OnNodeContextPopup claims the click first.
     if FHeaderVisible and (Y < FHeaderHeight) then
     begin
       if Button = TMouseButton.mbRight then
       begin
+        // The caller's menu wins when it marks the click handled; otherwise
+        // the built-in visibility popup takes over. HeaderHitTest keeps its
+        // index when nothing is hit (empty header / gap right of the last
+        // column), so the resolved column can legitimately stay -1.
+        LColumnIndex := -1;
+        LOnEdge := False;
+        if HeaderHitTest(X, LColumnIndex, LOnEdge) then
+          FContextColumn := LColumnIndex
+        else
+          FContextColumn := -1;
+        FContextNode := nil;
+        if Assigned(FOnNodeContextPopup) then
+        begin
+          LAccept := False;
+          FOnNodeContextPopup(Self, nil, FContextColumn, PointF(X, Y), PointerToScreen(PointF(X, Y)), LAccept);
+          if LAccept then
+          begin
+            VisualChanged;
+            Exit;
+          end;
+        end;
         // Pure-Skia popup: anchor at the cursor, flipped back inside the
         // control by HeaderMenuRect. No TPopupMenu / LocalToScreen needed.
         FMenuAnchor := PointF(Min(Max(4, X), Max(4, Width - 184)), Min(FHeaderHeight + 2, Max(4, Height - 4 - 40)));
         FMenuVisible := True;
         FMenuHotIndex := -1;
+        VisualChanged;
         Exit;
       end;
       if Button <> TMouseButton.mbLeft then
@@ -5520,6 +6198,7 @@ begin
           // Double-click on a resize edge: auto-fit the column width.
           AutoFitColumn(LColumnIndex);
           FLastClickColumn := -1;
+          VisualChanged;
           Exit;
         end;
         FLastClickNode := nil;
@@ -5529,6 +6208,7 @@ begin
         FHeaderResizeStartX := X;
         FHeaderResizeStartWidth := FColumns[LColumnIndex].Width;
         FMouseCapture := True;
+        VisualChanged;
         Exit;
       end;
       if LDbl then
@@ -5536,6 +6216,7 @@ begin
         FLastClickColumn := -1;
         if Assigned(FOnHeaderDblClick) then
           FOnHeaderDblClick(Self, LColumnIndex, Button, Shift, PointF(X, Y));
+        VisualChanged;
         Exit;
       end;
       FLastClickNode := nil;
@@ -5545,6 +6226,7 @@ begin
       FHeaderDragStart := PointF(X, Y);
       FHeaderInsertIndex := LColumnIndex;
       FMouseCapture := True;
+      VisualChanged;
       Exit;
     end;
 
@@ -5555,15 +6237,29 @@ begin
       FHotColumn := LColumn;
       if Button <> TMouseButton.mbLeft then
       begin
-        if (Button = TMouseButton.mbRight) and (not GetSelected(LNode)) then
+        if Button = TMouseButton.mbRight then
         begin
-          ClearSelection;
-          AddToSelection(LNode);
-          FFocusedNode := LNode;
-          FAnchorNode := LNode;
-          if Assigned(FOnChange) then
-            FOnChange(Self, LNode);
+          // Focus the hit row first (when not selected yet) so both the
+          // popup handler and the menu click handlers see a consistent
+          // selection / focus state, then hand the click to the caller.
+          if not GetSelected(LNode) then
+          begin
+            ClearSelection;
+            AddToSelection(LNode);
+            FFocusedNode := LNode;
+            FAnchorNode := LNode;
+            if Assigned(FOnChange) then
+              FOnChange(Self, LNode);
+          end;
+          FContextNode := LNode;
+          FContextColumn := LColumn;
+          if Assigned(FOnNodeContextPopup) then
+          begin
+            LAccept := False;
+            FOnNodeContextPopup(Self, LNode, LColumn, PointF(X, Y), PointerToScreen(PointF(X, Y)), LAccept);
+          end;
         end;
+        VisualChanged;
         Exit;
       end;
 
@@ -5582,6 +6278,7 @@ begin
           else
             EditNode(LNode, LColumn);
         end;
+        VisualChanged;
         Exit;
       end
       else if LDbl and (not LInToggle) and (not LInCheck) and (not FReadOnly) then
@@ -5590,6 +6287,7 @@ begin
         FLastClickNode := nil;
         FLastClickColumn := -1;
         EditNode(LNode, LColumn);
+        VisualChanged;
         Exit;
       end;
       FLastClickNode := LNode;
@@ -5599,11 +6297,13 @@ begin
       if LInToggle and HasChildren(LNode) then
       begin
         ToggleNode(LNode);
+        VisualChanged;
         Exit;
       end;
       if LInCheck and (LNode.CheckType <> ctNone) then
       begin
         ToggleCheck(LNode);
+        VisualChanged;
         Exit;
       end;
 
@@ -5618,6 +6318,7 @@ begin
               // the target - generous hit areas, no pixel hunting).
               FFocusedNode := LNode;
               OpenComboPopup(LNode, LColumn);
+              VisualChanged;
               Exit;
             end;
           sctRating:
@@ -5628,6 +6329,7 @@ begin
                 if FHotCellPartIndex >= 0 then
                 begin
                   ApplyCellRating(LNode, LColumn, FHotCellPartIndex + 1);
+                  VisualChanged;
                   Exit;
                 end;
               end;
@@ -5641,6 +6343,7 @@ begin
                 begin
                   LAccept := True;
                   FOnCellProgressClick(Self, LNode, LColumn, LIndex, LAccept);
+                  VisualChanged;
                   Exit;
                 end;
               end;
@@ -5652,6 +6355,7 @@ begin
               begin
                 if Assigned(FOnCellButtonClick) then
                   FOnCellButtonClick(Self, LNode, LColumn, FColumns[LColumn].ToolbarItems[FHotCellPartIndex].ID);
+                VisualChanged;
                 Exit;
               end;
             end;
@@ -5704,6 +6408,18 @@ begin
         ClearSelection;
       FLastClickNode := nil;
       FLastClickColumn := -1;
+    end
+    else if Button = TMouseButton.mbRight then
+    begin
+      // Right click on the free area below the last row / outside any
+      // column: no row to focus, but the caller may still want a popup.
+      FContextNode := nil;
+      FContextColumn := -1;
+      if Assigned(FOnNodeContextPopup) then
+      begin
+        LAccept := False;
+        FOnNodeContextPopup(Self, nil, -1, PointF(X, Y), PointerToScreen(PointF(X, Y)), LAccept);
+      end;
     end;
   finally
     FTreeLock.Leave;
@@ -5711,7 +6427,7 @@ begin
   VisualChanged;
 end;
 
-procedure TSkiaVirtualTree.MouseMove(Shift: TShiftState; X, Y: Single);
+procedure TSkiaVirtualTree.HandlePointerMove(Shift: TShiftState; X, Y: Single);
 var
   LNode: PVirtualNode;
   LColumn: Integer;
@@ -5720,7 +6436,6 @@ var
   LIndex, I, LCenters: Integer;
   LOnEdge: Boolean;
 begin
-  inherited MouseMove(Shift, X, Y);
   FLastMousePos := PointF(X, Y);
   if not Enabled then
     Exit;
@@ -5894,14 +6609,14 @@ begin
     // Interactive resize cursor: over an edge or while resizing.
     FHotResizeIndex := -1;
     if (FHeaderResizeIndex >= 0) then
-      Cursor := crHSplit
+      SetTreeCursor(SKVT_CURSOR_SIZEWE)
     else if FHeaderVisible and (Y < FHeaderHeight) and HeaderHitTest(X, LIndex, LOnEdge) and LOnEdge then
     begin
-      Cursor := crHSplit;
+      SetTreeCursor(SKVT_CURSOR_SIZEWE);
       FHotResizeIndex := LIndex;
     end
     else
-      Cursor := crDefault;
+      SetTreeCursor(SKVT_CURSOR_DEFAULT);
 
     // 7) Scrollbar hover (grows the bars while the mouse is over them).
     if FShowScrollBars then
@@ -5919,19 +6634,23 @@ begin
     //     cursor is near the ticks and track the tick under it for the
     //     caption tooltip. The eased fan itself animates in StepAnimations.
     UpdateTrackMarkerHover(X, Y);
+
+    // 8) Custom hints: resolve the hover target (cell, header, footer, tick)
+    //    and run / restart the delay timer. The reveal animates on the worker.
+    UpdateHintHover(X, Y);
   finally
     FTreeLock.Leave;
   end;
   VisualChanged;
 end;
 
-procedure TSkiaVirtualTree.MouseUp(Button: TMouseButton; Shift: TShiftState; X, Y: Single);
+procedure TSkiaVirtualTree.HandlePointerUp(Button: TMouseButton; Shift: TShiftState; X, Y: Single);
 var
   LOldIndex, LNewIndex, I: Integer;
+  LTargetIndex, LVisIdx: Integer;
   LMainItem, LItem: TSkiaTreeColumn;
   LSortDirection: TSortDirection;
 begin
-  inherited MouseUp(Button, Shift, X, Y);
   FMouseIsDown := False;
   FMouseCapture := False;
   FPossibleDrag := False;
@@ -5983,7 +6702,37 @@ begin
         LMainItem := nil;
       LOldIndex := FHeaderDragIndex;
       if (FHeaderInsertIndex >= 0) and (FHeaderInsertIndex <> FHeaderDragIndex) and (FHeaderInsertIndex <= FColumns.Count) then
-        LItem.Index := FHeaderInsertIndex;
+      begin
+        // FHeaderInsertIndex counts *visible* columns (see MouseMove). Map it
+        // back onto the collection index of the visible column at that
+        // position so hidden columns keep their place and the drop lands
+        // where the insertion line was drawn.
+        LTargetIndex := -1;
+        LVisIdx := 0;
+        for I := 0 to FColumns.Count - 1 do
+        begin
+          if not (coVisible in FColumns[I].Options) then
+            Continue;
+          if LVisIdx = FHeaderInsertIndex then
+          begin
+            LTargetIndex := I;
+            Break;
+          end;
+          Inc(LVisIdx);
+        end;
+        // Past the last visible column: drop after the last visible one.
+        if LTargetIndex < 0 then
+        begin
+          LTargetIndex := FColumns.Count - 1;
+          for I := FColumns.Count - 1 downto 0 do
+            if coVisible in FColumns[I].Options then
+            begin
+              LTargetIndex := I;
+              Break;
+            end;
+        end;
+        LItem.Index := LTargetIndex;
+      end;
       // Keep the main column reference stable across the reorder.
       if LMainItem <> nil then
         for I := 0 to FColumns.Count - 1 do
@@ -6045,12 +6794,11 @@ begin
   end;
 end;
 
-procedure TSkiaVirtualTree.DoMouseLeave;
+procedure TSkiaVirtualTree.HandlePointerLeave;
 begin
-  inherited DoMouseLeave;
   FTreeLock.Enter;
   try
-    if (FHotNode <> nil) or (FHeaderHotIndex <> -1) or (FHoverBarKind <> bkNone) or FHotFooter or (FHotColumnIndex <> -1) or FMenuVisible or FComboVisible or (FHotCellPartIndex >= 0) or (FMarkerFanTarget <> 0) or (FHotTrackTickIndex >= 0) then
+    if (FHotNode <> nil) or (FHeaderHotIndex <> -1) or (FHoverBarKind <> bkNone) or FHotFooter or (FHotColumnIndex <> -1) or FMenuVisible or FComboVisible or (FHotCellPartIndex >= 0) or (FMarkerFanTarget <> 0) or (FHotTrackTickIndex >= 0) or (FHint.Target <> htNone) then
     begin
       if Assigned(FOnHotChange) and (FHotNode <> nil) then
         FOnHotChange(Self, FHotNode, nil);
@@ -6070,6 +6818,8 @@ begin
       FHotTrackTickIndex := -1;
       FMenuVisible := False;
       FMenuHotIndex := -1;
+      // Leaving the control also dismisses the custom hint.
+      ResetHint;
       if FComboVisible then
       begin
         FComboVisible := False;
@@ -6078,7 +6828,7 @@ begin
         FComboHotIndex := -1;
         FComboWasCaptured := False;
       end;
-      Cursor := crDefault;
+      SetTreeCursor(SKVT_CURSOR_DEFAULT);
     end;
   finally
     FTreeLock.Leave;
@@ -6086,7 +6836,7 @@ begin
   VisualChanged;
 end;
 
-procedure TSkiaVirtualTree.MouseWheel(Shift: TShiftState; WheelDelta: Integer; var Handled: Boolean);
+procedure TSkiaVirtualTree.HandleWheel(Shift: TShiftState; WheelDelta: Integer; var Handled: Boolean);
 var
   LStep: Single;
 begin
@@ -6094,6 +6844,9 @@ begin
   begin
     if WheelDelta <> 0 then
     begin
+      // Wheel scrolling moves every target away from the cursor: dismiss the
+      // custom hint together with the combo popup below.
+      ResetHint;
       // Scrolling while the combo popup is open dismisses it first - the
       // popup is anchored to a cell that is about to move.
       if FComboVisible then
@@ -6143,7 +6896,6 @@ begin
       Handled := True;
     end;
   end;
-  inherited MouseWheel(Shift, WheelDelta, Handled);
 end;
 
 procedure TSkiaVirtualTree.Resize;
@@ -6184,6 +6936,204 @@ begin
   VisualChanged;
 end;
 { -------------------------------------------------------------------------- }
+{ Thin framework adapters                                                     }
+{ -------------------------------------------------------------------------- }
+
+{$IFDEF SKVT_FMX}
+{ FMX mouse adapters: forward the virtual TControl events into the shared }
+{ pointer pipeline (the shared methods no longer call inherited).           }
+procedure TSkiaVirtualTree.MouseDown(Button: TMouseButton; Shift: TShiftState; X, Y: Single);
+begin
+  inherited MouseDown(Button, Shift, X, Y);
+  HandlePointerDown(Button, Shift, X, Y);
+end;
+
+procedure TSkiaVirtualTree.MouseMove(Shift: TShiftState; X, Y: Single);
+begin
+  inherited MouseMove(Shift, X, Y);
+  HandlePointerMove(Shift, X, Y);
+end;
+
+procedure TSkiaVirtualTree.MouseUp(Button: TMouseButton; Shift: TShiftState; X, Y: Single);
+begin
+  inherited MouseUp(Button, Shift, X, Y);
+  HandlePointerUp(Button, Shift, X, Y);
+end;
+
+procedure TSkiaVirtualTree.MouseWheel(Shift: TShiftState; WheelDelta: Integer; var Handled: Boolean);
+begin
+  HandleWheel(Shift, WheelDelta, Handled);
+  if not Handled then
+    inherited MouseWheel(Shift, WheelDelta, Handled);
+end;
+
+procedure TSkiaVirtualTree.DoMouseLeave;
+begin
+  inherited DoMouseLeave;
+  HandlePointerLeave;
+end;
+
+procedure TSkiaVirtualTree.KeyDown(var Key: Word; var KeyChar: WideChar; Shift: TShiftState);
+begin
+  inherited KeyDown(Key, KeyChar, Shift);
+  HandleKeyDownShared(Key, KeyChar, Shift);
+end;
+{$ELSE}
+{ VCL message adapters: translate the window messages into the shared      }
+{ pointer / wheel pipeline. ShiftStateFor() comes from Vcl.Controls.        }
+procedure TSkiaVirtualTree.WMLButtonDown(var Message: TWMLButtonDown);
+begin
+  inherited;
+  HandlePointerDown(TMouseButton.mbLeft, KeysToShiftState(Message.Keys), Message.XPos, Message.YPos);
+end;
+
+procedure TSkiaVirtualTree.WMRButtonDown(var Message: TWMRButtonDown);
+begin
+  inherited;
+  HandlePointerDown(TMouseButton.mbRight, KeysToShiftState(Message.Keys), Message.XPos, Message.YPos);
+end;
+
+procedure TSkiaVirtualTree.WMMButtonDown(var Message: TWMMButtonDown);
+begin
+  inherited;
+  HandlePointerDown(TMouseButton.mbMiddle, KeysToShiftState(Message.Keys), Message.XPos, Message.YPos);
+end;
+
+{ The VCL routes a double click to WM_LBUTTONDBLCLK instead of a second }
+{ WM_LBUTTONDOWN; delivering it as a plain second press keeps the shared }
+{ double-click detection (time window based) working unchanged.          }
+procedure TSkiaVirtualTree.WMLButtonDblClk(var Message: TWMLButtonDown);
+begin
+  inherited;
+  HandlePointerDown(TMouseButton.mbLeft, KeysToShiftState(Message.Keys), Message.XPos, Message.YPos);
+end;
+
+procedure TSkiaVirtualTree.WMMouseMove(var Message: TWMMouseMove);
+begin
+  inherited;
+  HandlePointerMove(KeysToShiftState(Message.Keys), Message.XPos, Message.YPos);
+end;
+
+procedure TSkiaVirtualTree.WMLButtonUp(var Message: TWMLButtonUp);
+begin
+  inherited;
+  HandlePointerUp(TMouseButton.mbLeft, KeysToShiftState(Message.Keys), Message.XPos, Message.YPos);
+end;
+
+procedure TSkiaVirtualTree.WMRButtonUp(var Message: TWMRButtonUp);
+begin
+  inherited;
+  HandlePointerUp(TMouseButton.mbRight, KeysToShiftState(Message.Keys), Message.XPos, Message.YPos);
+end;
+
+procedure TSkiaVirtualTree.WMMButtonUp(var Message: TWMMButtonUp);
+begin
+  inherited;
+  HandlePointerUp(TMouseButton.mbMiddle, KeysToShiftState(Message.Keys), Message.XPos, Message.YPos);
+end;
+
+procedure TSkiaVirtualTree.WMMouseWheel(var Message: TWMMouseWheel);
+var
+  LHandled: Boolean;
+begin
+  LHandled := False;
+  HandleWheel(KeysToShiftState(Message.Keys), Message.WheelDelta, LHandled);
+  if LHandled then
+    Message.Result := 1
+  else
+    inherited;
+end;
+
+procedure TSkiaVirtualTree.CMMouseLeave(var Message: TMessage);
+begin
+  inherited;
+  HandlePointerLeave;
+end;
+
+{ The tree wants arrow keys, Home/End, PageUp/Down and friends while it }
+{ has focus, so report every relevant key as wanted input.               }
+procedure TSkiaVirtualTree.WMGetDlgCode(var Message: TWMGetDlgCode);
+begin
+  Message.Result := DLGC_WANTARROWS or DLGC_WANTCHARS or DLGC_WANTTAB;
+end;
+
+{ VCL key adapter: the VK_* codes already match the shared SKVT_VK_* }
+{ space, so the key only flows through the shared pipeline.           }
+procedure TSkiaVirtualTree.KeyDown(var Key: Word; Shift: TShiftState);
+var
+  LKeyChar: WideChar;
+begin
+  inherited KeyDown(Key, Shift);
+  // VCL delivers no KeyChar: printable keys (letters, digits, '+', '-',
+  // space) are derived from the key code so the shared character pipeline
+  // (incremental search, rating digits, +/- expand) works unchanged.
+  LKeyChar := #0;
+  if (Key >= Ord('0')) and (Key <= Ord('9')) then
+    LKeyChar := WideChar(Key)
+  else if (Key >= Ord('A')) and (Key <= Ord('Z')) and not (ssCtrl in Shift) then
+    LKeyChar := WideChar(Ord('a') + Key - Ord('A'))
+  else if (Key >= Ord('A')) and (Key <= Ord('Z')) then
+    LKeyChar := WideChar(Key - Ord('A') + 2); // Ctrl+letter control character
+  else if Key = SKVT_VK_SPACE then
+    LKeyChar := ' ';
+  {$IFDEF SKVT_VCL}
+  else if Key = VK_ADD then
+    LKeyChar := '+'
+  else if Key = VK_SUBTRACT then
+    LKeyChar := '-';
+  {$ENDIF}
+  HandleKeyDownShared(Key, LKeyChar, Shift);
+end;
+
+procedure TSkiaVirtualTree.DragOver(Source: TObject; X, Y: Integer; State: TDragState; var Accept: Boolean);
+var
+  LAccept: Boolean;
+begin
+  FTreeLock.Enter;
+  try
+    FExternalDrag := True;
+    FDragTargetNode := UpdateDropTarget(X, Y);
+    LAccept := FDragTargetNode <> nil;
+    if Assigned(FOnNodeDragOver) then
+      FOnNodeDragOver(Self, nil, FDragTargetNode, PointF(X, Y), LAccept);
+    Accept := LAccept;
+  finally
+    FTreeLock.Leave;
+  end;
+  VisualChanged;
+end;
+
+procedure TSkiaVirtualTree.DragDrop(Source: TObject; X, Y: Integer);
+begin
+  if FDragTargetNode <> nil then
+  begin
+    if Assigned(FOnNodeDragDrop) then
+      FOnNodeDragDrop(Self, nil, FDragTargetNode, PointF(X, Y), FDropMode);
+  end;
+  FTreeLock.Enter;
+  try
+    FDragTargetNode := nil;
+    FDropMode := dmNowhere;
+    FExternalDrag := False;
+  finally
+    FTreeLock.Leave;
+  end;
+  VisualChanged;
+end;
+{$ENDIF}
+
+{ Editor placement shared by both frameworks: FMX takes Single bounds, }
+{ the VCL TEdit expects integer pixels.                                 }
+procedure TSkiaVirtualTree.SetEditorBounds(const ALeft, ATop, AWidth, AHeight: Single);
+begin
+  {$IFDEF SKVT_FMX}
+  FEditor.SetBounds(ALeft, ATop, AWidth, AHeight);
+  {$ELSE}
+  FEditor.SetBounds(Round(ALeft), Round(ATop), Round(AWidth), Round(AHeight));
+  {$ENDIF}
+end;
+
+{ -------------------------------------------------------------------------- }
 { Clipboard                                                                   }
 { -------------------------------------------------------------------------- }
 
@@ -6192,7 +7142,6 @@ end;
 { is resolved through TPlatformServices.SupportsPlatformService.       }
 procedure TSkiaVirtualTree.CopySelectionToClipboard;
 var
-  LClipboard: IFMXClipboardService;
   LText: string;
   LLines: TStringList;
   I, J: Integer;
@@ -6225,19 +7174,57 @@ begin
   end;
   if (LText = '') or (csDestroying in ComponentState) then
     Exit;
+  CopyTextToClipboard(LText.Trim);
+end;
+
+{ Framework cursor switch: both frameworks expose the same cursor names, }
+{ only the horizontal resize cursor differs (crHSplit vs crSizeWE).       }
+procedure TSkiaVirtualTree.SetTreeCursor(const ACursor: TCursor);
+begin
+  Cursor := ACursor;
+end;
+
+{ Screen position of a control-local point: FMX maps through LocalToScreen,
+  the VCL through ClientToScreen. Used by the OnNodeContextPopup hook so the
+  caller can open any popup menu exactly at the cursor. }
+function TSkiaVirtualTree.PointerToScreen(const ALocalPos: TPointF): TPointF;
+{$IFDEF SKVT_VCL}
+var
+  LPoint: TPoint;
+{$ENDIF}
+begin
+  {$IFDEF SKVT_VCL}
+  LPoint := ClientToScreen(Point(Trunc(ALocalPos.X), Trunc(ALocalPos.Y)));
+  Result := PointF(LPoint.X, LPoint.Y);
+  {$ELSE}
+  Result := LocalToScreen(ALocalPos);
+  {$ENDIF}
+end;
+
+{ Framework clipboard: the VCL goes through Vcl.Clipbrd.Clipboard.AsText, }
+{ FMX resolves the IFMXClipboardService platform service.                 }
+procedure TSkiaVirtualTree.CopyTextToClipboard(const AText: string);
+{$IFDEF SKVT_FMX}
+var
+  LClipboard: IFMXClipboardService;
+{$ENDIF}
+begin
+  {$IFDEF SKVT_VCL}
+  Clipboard.AsText := AText;
+  {$ELSE}
   if TPlatformServices.Current.SupportsPlatformService(IFMXClipboardService, LClipboard) then
-    LClipboard.SetClipboard(LText.Trim);
+    LClipboard.SetClipboard(AText);
+  {$ENDIF}
 end;
 { -------------------------------------------------------------------------- }
 { Keyboard input                                                              }
 { -------------------------------------------------------------------------- }
 
-procedure TSkiaVirtualTree.KeyDown(var Key: Word; var KeyChar: WideChar; Shift: TShiftState);
+procedure TSkiaVirtualTree.HandleKeyDownShared(var Key: Word; var KeyChar: WideChar; Shift: TShiftState);
 var
   LIndex: Integer;
   LNode: PVirtualNode;
 begin
-  inherited KeyDown(Key, KeyChar, Shift);
   if not Enabled then
     Exit;
 
@@ -6246,7 +7233,7 @@ begin
   if FComboVisible then
   begin
     case Key of
-      vkUp:
+      SKVT_VK_UP:
         begin
           FTreeLock.Enter;
           try
@@ -6257,7 +7244,7 @@ begin
           end;
           Key := 0;
         end;
-      vkDown:
+      SKVT_VK_DOWN:
         begin
           FTreeLock.Enter;
           try
@@ -6268,21 +7255,21 @@ begin
           end;
           Key := 0;
         end;
-      vkHome:
+      SKVT_VK_HOME:
         begin
           FTreeLock.Enter;
           FComboHotIndex := 0;
           FTreeLock.Leave;
           Key := 0;
         end;
-      vkEnd:
+      SKVT_VK_END:
         begin
           FTreeLock.Enter;
           FComboHotIndex := FComboItems.Count - 1;
           FTreeLock.Leave;
           Key := 0;
         end;
-      vkReturn, vkSpace:
+      SKVT_VK_RETURN, SKVT_VK_SPACE:
         begin
           FTreeLock.Enter;
           try
@@ -6292,7 +7279,7 @@ begin
           end;
           Key := 0;
         end;
-      vkEscape:
+      SKVT_VK_ESCAPE:
         begin
           FTreeLock.Enter;
           try
@@ -6322,11 +7309,11 @@ begin
   end;
 
   case Key of
-    vkUp, vkDown:
+    SKVT_VK_UP, SKVT_VK_DOWN:
       begin
         // Alt+Down opens the combo popup of the focused cell when that
         // column is a combo column (mirrors the classic picklist shortcut).
-        if (Key = vkDown) and (ssAlt in Shift) and (FFocusedNode <> nil) and (FMainColumn >= 0) and (FMainColumn < FColumns.Count) and (CellTypeOf(FColumns[FMainColumn]) = sctDropDown) then
+        if (Key = SKVT_VK_DOWN) and (ssAlt in Shift) and (FFocusedNode <> nil) and (FMainColumn >= 0) and (FMainColumn < FColumns.Count) and (CellTypeOf(FColumns[FMainColumn]) = sctDropDown) then
         begin
           FTreeLock.Enter;
           try
@@ -6345,7 +7332,7 @@ begin
           LIndex := VisibleIndexOf(FFocusedNode);
           if LIndex < 0 then
             LIndex := 0
-          else if Key = vkUp then
+          else if Key = SKVT_VK_UP then
             LIndex := Max(0, LIndex - 1)
           else
             LIndex := Min(FVisibleNodes.Count - 1, LIndex + 1);
@@ -6371,7 +7358,7 @@ begin
         Key := 0;
       end;
 
-    vkLeft:
+    SKVT_VK_LEFT:
       if ssCtrl in Shift then
       begin
         FTreeLock.Enter;
@@ -6390,7 +7377,7 @@ begin
         Key := 0;
       end;
 
-    vkRight:
+    SKVT_VK_RIGHT:
       if ssCtrl in Shift then
       begin
         FTreeLock.Enter;
@@ -6409,7 +7396,7 @@ begin
         Key := 0;
       end;
 
-    vkHome:
+    SKVT_VK_HOME:
       begin
         if FVisibleNodes.Count > 0 then
         begin
@@ -6419,7 +7406,7 @@ begin
         Key := 0;
       end;
 
-    vkEnd:
+    SKVT_VK_END:
       begin
         if FVisibleNodes.Count > 0 then
         begin
@@ -6430,7 +7417,7 @@ begin
         Key := 0;
       end;
 
-    vkPrior, vkNext:
+    SKVT_VK_PRIOR, SKVT_VK_NEXT:
       begin
         if FVisibleNodes.Count > 0 then
         begin
@@ -6439,7 +7426,7 @@ begin
             LIndex := VisibleIndexOf(FFocusedNode);
             if LIndex < 0 then
               LIndex := 0;
-            if Key = vkPrior then
+            if Key = SKVT_VK_PRIOR then
               LIndex := LIndex - Max(1, Round(ViewHeight / Max(12, FDefaultNodeHeight)))
             else
               LIndex := LIndex + Max(1, Round(ViewHeight / Max(12, FDefaultNodeHeight)));
@@ -6454,7 +7441,7 @@ begin
         end;
       end;
 
-    vkSpace:
+    SKVT_VK_SPACE:
       begin
         if FFocusedNode <> nil then
         begin
@@ -6463,7 +7450,7 @@ begin
         end;
       end;
 
-    vkF2:
+    SKVT_VK_F2:
       begin
         if (FFocusedNode <> nil) and (not FReadOnly) then
         begin
@@ -6481,7 +7468,7 @@ begin
         Key := 0;
       end;
 
-    vkDelete:
+    SKVT_VK_DELETE:
       begin
         // Del removes the selected nodes directly when allowed. The editor
         // handles its own Delete key while it is active.
@@ -6492,7 +7479,7 @@ begin
         end;
       end;
 
-    vkF3:
+    SKVT_VK_F3:
       begin
         // F3 cycles the bookmarked rows (Shift+F3 backwards). Without any
         // bookmark it continues the running type-ahead / active filter match
@@ -6509,7 +7496,7 @@ begin
         Key := 0;
       end;
 
-    vkEscape:
+    SKVT_VK_ESCAPE:
       begin
         if FSearchText <> '' then
         begin
@@ -6526,7 +7513,7 @@ begin
         end;
       end;
 
-    vkA:
+    SKVT_VK_A:
       if (ssCtrl in Shift) and FMultiSelect then
       begin
         SelectAll;
@@ -6788,6 +7775,7 @@ end;
 { External (FMX) drag & drop integration                                      }
 { -------------------------------------------------------------------------- }
 
+{$IFDEF SKVT_FMX}
 procedure TSkiaVirtualTree.DragOver(const Data: TDragObject; const Point: TPointF; var Operation: TDragOperation);
 var
   LAccept: Boolean;
@@ -6827,6 +7815,7 @@ begin
   end;
   VisualChanged;
 end;
+{$ENDIF}
 { -------------------------------------------------------------------------- }
 { Inline editor (strictly main thread)                                        }
 { -------------------------------------------------------------------------- }
@@ -6909,20 +7898,32 @@ begin
   if (FColumns.VisibleCount = 0) then
     LRect.Left := LRect.Left + 8 + (GetLevel(FEditingNode) + 1) * FIndentWidth + SKTREE_TOGGLE_AREA + SKTREE_CHECK_AREA + IfThen(FShowIcons, SKTREE_ICON_AREA, 0);
   LRect := RectF(LRect.Left + 2, LRect.Top + 1, Max(LRect.Left + 4, LRect.Right - 2), Max(LRect.Top + 2, LRect.Bottom - 1));
-  FEditor.SetBounds(LRect.Left, LRect.Top, LRect.Width, LRect.Height);
+  SetEditorBounds(LRect.Left, LRect.Top, LRect.Width, LRect.Height);
 end;
 
+{$IFDEF SKVT_FMX}
 procedure TSkiaVirtualTree.EditorKeyDown(Sender: TObject; var Key: Word; var KeyChar: WideChar; Shift: TShiftState);
+begin
+  EditorKeyDownCore(Key);
+end;
+{$ELSE}
+procedure TSkiaVirtualTree.EditorKeyDown(Sender: TObject; var Key: Word; Shift: TShiftState);
+begin
+  EditorKeyDownCore(Key);
+end;
+{$ENDIF}
+
+procedure TSkiaVirtualTree.EditorKeyDownCore(var Key: Word);
 begin
   if FEditorState <> tesEditing then
     Exit;
   case Key of
-    vkReturn:
+    SKVT_VK_RETURN:
       begin
         CommitEditor(False);
         Key := 0;
       end;
-    vkEscape:
+    SKVT_VK_ESCAPE:
       begin
         CommitEditor(True);
         Key := 0;
@@ -7006,11 +8007,14 @@ end;
 { -------------------------------------------------------------------------- }
 
 { True while anything still moves: scroll physics, expand/overlay anims, }
-{ per-node slide offsets, particles, scrollbar fade, search badge or a     }
-{ running drag. The worker thread sleeps only when this is False.          }
+{ per-node slide offsets, particles, scrollbar fade, search badge, a       }
+{ running drag or a pending / animating custom hint. The worker thread     }
+{ sleeps only when this is False.                                          }
 function TSkiaVirtualTree.AnimationsActive: Boolean;
 begin
-  Result := (Abs(FTargetScrollY - FScrollY) > 0.1) or (Abs(FTargetScrollX - FScrollX) > 0.1) or (Abs(FScrollVelY) > 0.5) or (Abs(FScrollVelX) > 0.5) or FExpandAnim.Active or (FOverlayAnims.Count > 0) or (FSlideAnimCount > 0) or (FParticles.Count > 0) or (FScrollbarAlpha > 0.01) or ((FMarkerFan > 0.01) and (FMarkerFan < 0.99)) or (FSearchText <> '') or FDragActive;
+  Result := (Abs(FTargetScrollY - FScrollY) > 0.1) or (Abs(FTargetScrollX - FScrollX) > 0.1) or (Abs(FScrollVelY) > 0.5) or (Abs(FScrollVelX) > 0.5) or FExpandAnim.Active or (FOverlayAnims.Count > 0) or (FSlideAnimCount > 0) or (FParticles.Count > 0) or (FScrollbarAlpha > 0.01) or ((FMarkerFan > 0.01) and (FMarkerFan < 0.99)) or (FSearchText <> '') or FDragActive or
+    // A hint is pending while its delay runs or its reveal animates.
+    ((FHint.Target <> htNone) and ((not FHint.Shown) or (FHint.RevealStamp < 0) or (FAnimClock - FHint.RevealStamp < FHintAnimDuration)));
 end;
 
 procedure TSkiaVirtualTree.StepAnimations(const ADeltaSeconds: Double);
@@ -7266,6 +8270,16 @@ begin
       UpdateDragState(FLastMousePos.X, FLastMousePos.Y);
     end;
   end;
+
+  // ---- custom hint delay / reveal ---------------------------------------------
+  StepHint(ADeltaSeconds);
+
+  // ---- adaptive frame-rate activity -------------------------------------------
+  // Running effects (scroll physics, particles, overlays, hints, a drag or an
+  // open search badge) are continuous activity: report it so AdaptiveFPS
+  // keeps pacing at ActiveTargetFPS until the last animation has settled.
+  if AnimationsActive then
+    NotifyActivity;
 end;
 
 procedure TSkiaVirtualTree.ClearAnimations;
@@ -7497,7 +8511,11 @@ procedure TSkiaVirtualTree.PaintTree(const ACanvas: ISkCanvas; const ADest: TRec
 begin
   if (csDestroying in ComponentState) or (FColumns = nil) or (FVisibleY = nil) then
     Exit;
+  {$IFDEF SKVT_VCL}
+  FDrawOpacity := 1.0;
+  {$ELSE}
   FDrawOpacity := Opacity;
+  {$ENDIF}
   EnsureFonts;
   if FStructureDirty then
   begin
@@ -7538,6 +8556,9 @@ begin
     // The open combo popup is the topmost layer.
     if FComboVisible then
       DrawComboPopup(ACanvas);
+    // The custom hint floats above every other overlay (header, footer,
+    // scrollbars and popups included).
+    DrawHint(ACanvas);
 
     if Assigned(FOnAfterDraw) then
       FOnAfterDraw(Self, ACanvas, ADest);
@@ -7672,8 +8693,9 @@ var
   LRect: TRectF;
   LSelected, LHot, LDisabled: Boolean;
   LMainLeft, LBaseX, LToggleX: Single;
+  LClipRight: Single;
   LMainColumnIndex: Integer;
-  LScale, LPop: Single;
+  LScale, LPop, LEase: Single;
   LCenter: TPointF;
   I: Integer;
   LColumn: TSkiaTreeColumn;
@@ -7707,8 +8729,13 @@ begin
         LRowAlpha := LRowAlpha * LNode.AnimProgress;
       aeSlideIn:
         begin
-          LRowAlpha := LRowAlpha * Min(1, LNode.AnimProgress * 1.6);
-          LRect := SkTOffsetRect(LRect, -26 * (1 - LNode.AnimProgress), 0);
+          // EaseOutCubic drives both travel directions so the row decelerates
+          // into place instead of moving linearly: horizontally from the left
+          // and vertically by the node's OffsetY (sub-nodes glide up from
+          // below their parent).
+          LEase := SkTEaseOutCubic(LNode.AnimProgress);
+          LRowAlpha := LRowAlpha * Min(1, LEase * 1.6);
+          LRect := SkTOffsetRect(LRect, -28 * (1 - LEase), LNode.OffsetY * (1 - LEase));
         end;
       aePopScale:
         begin
@@ -7731,22 +8758,30 @@ begin
     LBgColor := FColors.RowAlternate
   else
     LBgColor := FColors.Row;
-  if LHot then
+  if LHot and FHotTrack and (htpRowBackground in FHotTrackParts) then
     LBgColor := SkTLerpColor(LBgColor, FColors.RowHot, 0.65);
   FPaintFill.Style := TSkPaintStyle.Fill;
   FPaintFill.Color := SkTMulColor(LBgColor, LRowAlpha);
   ACanvas.DrawRoundRect(RectF(LRect.Left + 2, LRect.Top + SKTREE_ROW_VGAP, LRect.Right - 2, LRect.Bottom - SKTREE_ROW_VGAP), FSelectionBorderRadius, FSelectionBorderRadius, FPaintFill);
 
-  // Hot tracking: translucent HotTrackColor wash over the hovered row plus a
-  // slim accent bar at the left edge. Skipped for selected rows so the
-  // selection chrome stays readable.
+  // Hot tracking per HotTrackParts: the hovered row can receive a translucent
+  // hot fill (RowHotBackground) plus a slim accent bar at its left edge
+  // (RowBorder). Skipped for selected rows so the selection chrome stays
+  // readable.
   if LHot and FHotTrack then
   begin
-    FPaintFill.Style := TSkPaintStyle.Fill;
-    FPaintFill.Color := SkTMulColor(FColors.HotTrackColor, LRowAlpha * FDrawOpacity);
-    ACanvas.DrawRoundRect(RectF(LRect.Left + 2, LRect.Top + SKTREE_ROW_VGAP, LRect.Right - 2, LRect.Bottom - SKTREE_ROW_VGAP), FSelectionBorderRadius, FSelectionBorderRadius, FPaintFill);
-    FPaintFill.Color := SkTMulColor(FColors.Accent, LRowAlpha * FDrawOpacity);
-    ACanvas.DrawRect(RectF(LRect.Left + 2, LRect.Top + SKTREE_ROW_VGAP + 2, LRect.Left + 4.5, LRect.Bottom - SKTREE_ROW_VGAP - 2), FPaintFill);
+    if htpRowBackground in FHotTrackParts then
+    begin
+      FPaintFill.Style := TSkPaintStyle.Fill;
+      FPaintFill.Color := SkTMulColor(FColors.RowHotBackground, LRowAlpha * FDrawOpacity);
+      ACanvas.DrawRoundRect(RectF(LRect.Left + 2, LRect.Top + SKTREE_ROW_VGAP, LRect.Right - 2, LRect.Bottom - SKTREE_ROW_VGAP), FSelectionBorderRadius, FSelectionBorderRadius, FPaintFill);
+    end;
+    if htpRowBorder in FHotTrackParts then
+    begin
+      FPaintFill.Style := TSkPaintStyle.Fill;
+      FPaintFill.Color := SkTMulColor(FColors.RowHotBorder, LRowAlpha * FDrawOpacity);
+      ACanvas.DrawRect(RectF(LRect.Left + 2, LRect.Top + SKTREE_ROW_VGAP + 2, LRect.Left + 4.5, LRect.Bottom - SKTREE_ROW_VGAP - 2), FPaintFill);
+    end;
   end;
 
   // Focused rows get a slim accent bar at the left edge plus the configured
@@ -7762,16 +8797,6 @@ begin
       FPaintStroke.Color := SkTMulColor(FColors.FocusBorderColor, LRowAlpha * 0.85);
       ACanvas.DrawRoundRect(RectF(LRect.Left + 2, LRect.Top + SKTREE_ROW_VGAP, LRect.Right - 2, LRect.Bottom - SKTREE_ROW_VGAP), FSelectionBorderRadius, FSelectionBorderRadius, FPaintStroke);
     end;
-  end;
-
-  // ---- Bookmark gutter dot -----------------------------------------------------
-  // Bookmarked rows carry a small aqua dot at the left edge of the row, the
-  // row-level counterpart of the tick in the scrollbar track.
-  if vsBookmarked in LNode.States then
-  begin
-    FPaintFill.Style := TSkPaintStyle.Fill;
-    FPaintFill.Color := SkTAlphaMul(TAlphaColors.Aqua, LRowAlpha * FDrawOpacity);
-    ACanvas.DrawCircle(LRect.Left + 6.5, (LRect.Top + LRect.Bottom) / 2, 2.8, FPaintFill);
   end;
 
   // ---- Geometry of the main column -------------------------------------------
@@ -7790,7 +8815,15 @@ begin
 
   // ---- Tree lines (L / T shaped connectors) ---------------------------------
   if FShowTreeLines and (LLevel > 0) and (FTreeLineStyle <> tlsNone) then
-    DrawTreeLines(ACanvas, LNode, LRect, LMainLeft, LRowAlpha);
+  begin
+    // Clip the connectors to the main column so they never reach into
+    // neighbouring columns; without columns the full width is available.
+    if (FColumns.Count > 0) and (FColumns.VisibleCount > 0) then
+      LClipRight := LMainLeft + FColumns[LMainColumnIndex].Width
+    else
+      LClipRight := LRect.Right;
+    DrawTreeLines(ACanvas, LNode, LRect, LBaseX, LClipRight, LRowAlpha);
+  end;
 
   // Parent nodes are visually emphasized: a light accent tint fills their row
   // background so the hierarchy can be grasped at a glance.
@@ -7836,30 +8869,36 @@ begin
   end;
 
   // ---- Cells -----------------------------------------------------------------------
-  // Hot cell overlay: the hovered cell (but not the expander / check zone)
-  // gets its own translucent wash so the column under the cursor is visible.
-  if FHotTrack and (not LSelected) and (FHotColumnIndex >= 0) and (LNode = FHotNode) and (not FHotInToggle) and (not FHotInCheck) and (FColumns.VisibleCount > 0) and (FHotColumnIndex < FColumns.Count) then
+  // Hot cell highlighting per HotTrackParts: the hovered cell (but not the
+  // expander / check zone) can receive a translucent background fill and/or a
+  // 1 px border. Inside the main column the highlight starts right of the
+  // glyphs and is bounded by the main column's real width, so it never
+  // bleeds into the neighbouring column.
+  if FHotTrack and (not LSelected) and ((htpCellBackground in FHotTrackParts) or (htpCellBorder in FHotTrackParts)) and (FHotColumnIndex >= 0) and (LNode = FHotNode) and (not FHotInToggle) and (not FHotInCheck) and (FColumns.VisibleCount > 0) and (FHotColumnIndex < FColumns.Count) then
   begin
     LColumnLeft := ColumnScreenLeft(FHotColumnIndex);
     if FHotColumnIndex = LMainColumnIndex then
     begin
-      // Main column: only the area right of the glyphs highlights.
-      LCellRect := RectF(LBaseX + SKTREE_TOGGLE_AREA + LCheckUsed + LIconUsed, LRect.Top + SKTREE_ROW_VGAP, LRect.Right - 2, LRect.Bottom - SKTREE_ROW_VGAP);
-      if LCellRect.Width > 4 then
-      begin
-        FPaintFill.Style := TSkPaintStyle.Fill;
-        FPaintFill.Color := SkTMulColor(FColors.HotTrackColor, LRowAlpha * FDrawOpacity * 0.8);
-        ACanvas.DrawRoundRect(LCellRect, 4, 4, FPaintFill);
-      end;
+      // Main column: only the area right of the glyphs highlights; the right
+      // edge follows the main column's actual width.
+      LCellRect := RectF(LBaseX + SKTREE_TOGGLE_AREA + LCheckUsed + LIconUsed, LRect.Top + SKTREE_ROW_VGAP, LColumnLeft + FColumns[FHotColumnIndex].Width, LRect.Bottom - SKTREE_ROW_VGAP);
     end
     else
-    begin
       LCellRect := RectF(LColumnLeft, LRect.Top + SKTREE_ROW_VGAP, LColumnLeft + FColumns[FHotColumnIndex].Width, LRect.Bottom - SKTREE_ROW_VGAP);
-      if LCellRect.Width > 4 then
+    if LCellRect.Width > 4 then
+    begin
+      if htpCellBackground in FHotTrackParts then
       begin
         FPaintFill.Style := TSkPaintStyle.Fill;
-        FPaintFill.Color := SkTMulColor(FColors.HotTrackColor, LRowAlpha * FDrawOpacity * 0.8);
+        FPaintFill.Color := SkTMulColor(FColors.CellHotBackground, LRowAlpha * FDrawOpacity);
         ACanvas.DrawRoundRect(LCellRect, 4, 4, FPaintFill);
+      end;
+      if htpCellBorder in FHotTrackParts then
+      begin
+        FPaintStroke.Style := TSkPaintStyle.Stroke;
+        FPaintStroke.StrokeWidth := 1;
+        FPaintStroke.Color := SkTMulColor(FColors.CellHotBorder, LRowAlpha * FDrawOpacity);
+        ACanvas.DrawRoundRect(LCellRect, 4, 4, FPaintStroke);
       end;
     end;
   end;
@@ -7944,6 +8983,24 @@ begin
     end;
   end;
 
+  // ---- Bookmark indicator -----------------------------------------------------
+  // Drawn last so no later fill (parent tint, alternation, hot state, cell
+  // painting) can cover it: bookmarked rows carry a subtle 1 px aqua frame
+  // around the whole row plus the small aqua dot at the top-left corner,
+  // the row-level counterpart of the tick in the scrollbar track. The dot
+  // sits inside the frame clear of tree lines, expander, checkbox and icon
+  // at every level and on multi-line rows.
+  if vsBookmarked in LNode.States then
+  begin
+    FPaintStroke.Style := TSkPaintStyle.Stroke;
+    FPaintStroke.StrokeWidth := 1;
+    FPaintStroke.Color := SkTAlphaMul(TAlphaColors.Aqua, LRowAlpha * FDrawOpacity * 0.55);
+    ACanvas.DrawRoundRect(RectF(LRect.Left + 2, LRect.Top + SKTREE_ROW_VGAP, LRect.Right - 2, LRect.Bottom - SKTREE_ROW_VGAP), FSelectionBorderRadius, FSelectionBorderRadius, FPaintStroke);
+    FPaintFill.Style := TSkPaintStyle.Fill;
+    FPaintFill.Color := SkTAlphaMul(TAlphaColors.Aqua, LRowAlpha * FDrawOpacity);
+    ACanvas.DrawCircle(LRect.Left + 6.5, LRect.Top + SKTREE_ROW_VGAP + 4.5, 2.5, FPaintFill);
+  end;
+
   // Undo the pop-scale transform.
   if LDidSave then
     ACanvas.Restore;
@@ -7974,16 +9031,27 @@ begin
   end;
 end;
 { Draws real L/T-shaped tree connectors honouring TreeLineStyle (solid or  }
-{ dotted) and TreeLineWidth.                                                }
-procedure TSkiaVirtualTree.DrawTreeLines(const ACanvas: ISkCanvas; ANode: PVirtualNode; const ARowRect: TRectF; const ABaseX: Single; const AAlphaMul: Single);
+{ dotted) and TreeLineWidth. AClipRight bounds the drawing to the main }
+{ column so the connectors never reach into neighbouring columns when }
+{ the main column is narrow.                                            }
+procedure TSkiaVirtualTree.DrawTreeLines(const ACanvas: ISkCanvas; ANode: PVirtualNode; const ARowRect: TRectF; const ABaseX, AClipRight: Single; const AAlphaMul: Single);
 var
   LLevel, I: Integer;
   LPivotX, LRowMidY: Single;
   LLastChild: Boolean;
+  LClipRect: TRectF;
 begin
   LLevel := GetLevel(ANode);
   if LLevel <= 0 then
     Exit;
+  // Clamp the connectors to the main column's width; without columns the
+  // whole control width is available.
+  if AClipRight > ARowRect.Left then
+    LClipRect := RectF(ARowRect.Left, ARowRect.Top, AClipRight, ARowRect.Bottom)
+  else
+    LClipRect := ARowRect;
+  ACanvas.Save;
+  ACanvas.ClipRect(LClipRect);
   FPaintStroke.Style := TSkPaintStyle.Stroke;
   FPaintStroke.StrokeWidth := FTreeLineWidth;
   if FTreeLineStyle = tlsDotted then
@@ -8016,6 +9084,7 @@ begin
   LPivotX := ABaseX - FIndentWidth + SKTREE_TOGGLE_AREA / 2;
   ACanvas.DrawLine(LPivotX, LRowMidY, ABaseX + 1, LRowMidY, FPaintStroke);
   FPaintStroke.PathEffect := nil;
+  ACanvas.Restore;
 end;
 { Resolves which icon a node carries. Handlers may override the default     }
 { folder/document decision entirely (including nikNone to hide one node).    }
@@ -8199,6 +9268,12 @@ begin
   else
     LAlignment := taLeftJustify;
 
+  // Hot font per HotTrackParts: the text of the hovered cell switches to the
+  // dedicated CellHotText color so the content itself signals the hover even
+  // without any background or border.
+  if FHotTrack and (htpCellFont in FHotTrackParts) and (ANode = FHotNode) and (FHotColumnIndex = AColumn) and (not (vsDisabled in ANode.States)) then
+    LColor := FColors.CellHotText;
+
   // Parent nodes are drawn with synthetic bold + a light accent tint so the
   // hierarchy pops out immediately.
   LEmbolden := ABold and (not (vsDisabled in ANode.States));
@@ -8362,9 +9437,9 @@ begin
   LQuarter := LSize / 4;
   FPaintStroke.Style := TSkPaintStyle.Stroke;
   FPaintStroke.StrokeWidth := 1.8;
-  if (ANode = FHotNode) and FHotInToggle and FHotTrack and (FHeaderHotIndex < 0) then
+  if (ANode = FHotNode) and FHotInToggle and FHotTrack and (htpExpander in FHotTrackParts) and (FHeaderHotIndex < 0) then
   begin
-    // Hovering the expander: aqua wash behind the chevron plus the hot color.
+    // Hovering the expander: hot wash behind the chevron plus the hot color.
     FPaintFill.Style := TSkPaintStyle.Fill;
     FPaintFill.Color := SkTMulColor(FColors.HotTrackColor, AAlphaMul * FDrawOpacity * 0.7);
     ACanvas.DrawCircle(ACX, ACY, LSize * 1.4, FPaintFill);
@@ -8390,8 +9465,8 @@ var
 begin
   LCenterX := (ARect.Left + ARect.Right) / 2;
   LCenterY := (ARect.Top + ARect.Bottom) / 2;
-  // Hovering the check glyph: aqua wash behind it so the click target reads.
-  if FHotTrack and FHotInCheck and (ANode = FHotNode) then
+  // Hovering the check glyph: hot wash behind it so the click target reads.
+  if FHotTrack and FHotInCheck and (ANode = FHotNode) and (htpCheck in FHotTrackParts) then
   begin
     FPaintFill.Style := TSkPaintStyle.Fill;
     FPaintFill.Color := SkTMulColor(FColors.HotTrackColor, AAlphaMul * FDrawOpacity * 0.7);
@@ -8470,6 +9545,7 @@ procedure TSkiaVirtualTree.DrawHeader(const ACanvas: ISkCanvas);
 var
   LX, LRight, LScreenLeft, LScreenRight: Single;
   I: Integer;
+  LInsertCol: Integer;
   LColumn: TSkiaTreeColumn;
   LRect: TRectF;
   LText: string;
@@ -8500,22 +9576,35 @@ begin
     if (LScreenRight > 0) and (LScreenLeft < Width) then
     begin
       LRect := RectF(LScreenLeft, 0, LScreenRight, FHeaderHeight);
-      if (I = FHeaderHotIndex) or (I = FHeaderPressedIndex) then
+      // Header hover per HotTrackParts: pressed columns keep the classic
+      // HeaderHot press tint; the hovered one can additionally light up its
+      // background, border and/or font.
+      if (I = FHeaderPressedIndex) or ((I = FHeaderHotIndex) and FHotTrack and ((htpHeaderBackground in FHotTrackParts) or (htpHeaderBorder in FHotTrackParts) or (htpHeaderFont in FHotTrackParts))) then
       begin
-        FPaintFill.Style := TSkPaintStyle.Fill;
-        FPaintFill.Color := FColors.HeaderHot;
-        ACanvas.DrawRect(LRect, FPaintFill);
-        // Aqua wash over the hovered header cell (not over a pressed one).
-        if (I = FHeaderHotIndex) and FHotTrack then
+        if (I = FHeaderPressedIndex) or (htpHeaderBackground in FHotTrackParts) then
         begin
-          FPaintFill.Color := SkTMulColor(FColors.HotTrackColor, FDrawOpacity * 0.8);
+          FPaintFill.Style := TSkPaintStyle.Fill;
+          if I = FHeaderPressedIndex then
+            FPaintFill.Color := FColors.HeaderHot
+          else
+            FPaintFill.Color := SkTMulColor(FColors.HeaderHotBackground, FDrawOpacity);
           ACanvas.DrawRect(LRect, FPaintFill);
+        end;
+        if (I = FHeaderHotIndex) and FHotTrack and (htpHeaderBorder in FHotTrackParts) then
+        begin
+          FPaintStroke.Style := TSkPaintStyle.Stroke;
+          FPaintStroke.StrokeWidth := 1;
+          FPaintStroke.Color := SkTMulColor(FColors.HeaderHotBorder, FDrawOpacity);
+          ACanvas.DrawRect(RectF(LRect.Left + 0.5, LRect.Top + 0.5, LRect.Right - 0.5, LRect.Bottom - 0.5), FPaintStroke);
         end;
       end;
       if LColumn.Text <> '' then
       begin
         FPaintFill.Style := TSkPaintStyle.Fill;
-        FPaintFill.Color := FColors.HeaderText;
+        if (I = FHeaderHotIndex) and FHotTrack and (htpHeaderFont in FHotTrackParts) then
+          FPaintFill.Color := FColors.HeaderHotText
+        else
+          FPaintFill.Color := FColors.HeaderText;
         LText := EllipsizeText(LColumn.Text, LRect.Width - 2 * SKTREE_CELL_HPADDING - 14);
         ACanvas.Save;
         ACanvas.ClipRect(LRect);
@@ -8540,24 +9629,40 @@ begin
   begin
     LInsertX := 0;
     I := 0;
+    // Map the visible insertion index back onto the collection index of the
+    // visible column at that position - exactly like MouseUp does before it
+    // moves the item - so hidden columns never shift the line.
+    LInsertCol := -1;
     for var LCol := 0 to FColumns.Count - 1 do
     begin
       if not (coVisible in FColumns[LCol].Options) then
         Continue;
       if I = FHeaderInsertIndex then
+      begin
+        LInsertCol := LCol;
         Break;
-      LInsertX := LInsertX + FColumns[LCol].Width;
+      end;
       Inc(I);
     end;
-    if I < FHeaderInsertIndex then
-      LInsertX := FColumns.TotalWidth; // dropped past the last column
-    // Convert to a screen position honouring the pinned block: the insert
-    // index counts visible columns, so map it back onto that column's
-    // screen left edge when possible.
-    if (FHeaderInsertIndex >= 0) and (FHeaderInsertIndex < FColumns.Count) and (I = FHeaderInsertIndex) and (coVisible in FColumns[FHeaderInsertIndex].Options) then
-      LInsertX := ColumnScreenLeft(FHeaderInsertIndex)
+    if LInsertCol >= 0 then
+      // Screen position of that column's left edge (honours pinning).
+      LInsertX := ColumnScreenLeft(LInsertCol)
     else
-      LInsertX := LInsertX - FScrollX;
+    begin
+      // Past the last visible column: the line sits at the last visible
+      // column's screen right edge (pinning-aware), or the content end.
+      LInsertCol := -1;
+      for var LCol2 := FColumns.Count - 1 downto 0 do
+        if coVisible in FColumns[LCol2].Options then
+        begin
+          LInsertCol := LCol2;
+          Break;
+        end;
+      if LInsertCol >= 0 then
+        LInsertX := ColumnScreenLeft(LInsertCol) + FColumns[LInsertCol].Width
+      else
+        LInsertX := 0;
+    end;
 
     FPaintFill.Style := TSkPaintStyle.Fill;
     FPaintFill.Color := SkTMulColor(FColors.Accent, 0.9);
@@ -8855,6 +9960,8 @@ begin
   if FComboHotIndex < 0 then
     FComboHotIndex := 0;
   FComboWasCaptured := FMouseCapture or FMouseIsDown;
+  VisualChanged;
+  NotifyActivity;
 end;
 { Closes the popup. ACommit = True picks FComboHotIndex first. }
 procedure TSkiaVirtualTree.CloseComboPopup(const ACommit: Boolean);
@@ -8870,7 +9977,13 @@ begin
   FComboHotIndex := -1;
   FComboWasCaptured := False;
   if ACommit and (LIndex >= 0) and (LIndex < FComboItems.Count) then
-    CommitComboPick(LIndex);
+    CommitComboPick(LIndex)
+  else
+  begin
+    // A dismiss must reach the screen even without a following mouse move.
+    VisualChanged;
+    NotifyActivity;
+  end;
 end;
 { Applies a picked item: OnCellPick may veto; the accepted text is stored }
 { through the same OnNewText / OnEdited chain as the inline editor.       }
@@ -8889,6 +10002,8 @@ begin
   if Assigned(FOnEdited) then
     FOnEdited(Self, FComboNode, FComboColumn);
   FFocusedNode := FComboNode;
+  VisualChanged;
+  NotifyActivity;
 end;
 { Central dispatch used by DrawRow: replaces DrawCellText for the         }
 { dedicated cell types. OnPaintText is NOT called for them (their "text"  }
@@ -9452,15 +10567,20 @@ begin
     FTrackTicks.Add(LTick);
   end;
 end;
-{ Fisheye fan-out: ticks within SKTREE_TICK_FAN_RANGE of the cursor are }
-{ re-laid into slots around it, each one at least SKTREE_TICK_FAN_PITCH }
-{ apart, so closely spaced ticks separate cleanly. The block is clamped  }
-{ to the track bounds as a whole, and every displacement is blended by   }
-{ the eased FMarkerFan, which makes the fan open and close smoothly.     }
+{ Fisheye fan-out around fixed cluster midpoints. Neighbouring ticks whose }
+{ true positions lie within SKTREE_TICK_CLUSTER_GAP form one cluster; when }
+{ the cursor is anywhere inside the cluster's capture zone the cluster is  }
+{ laid into slots around its own midpoint (the average of the outermost    }
+{ true positions), never around the cursor itself. The slots are spaced    }
+{ SKTREE_TICK_FAN_PITCH apart, the whole block is clamped to the track     }
+{ bounds, and every displacement is blended by the eased FMarkerFan so the }
+{ fan opens and closes smoothly. Because the anchor is the cluster, the    }
+{ fanned positions are identical for hovering and for clicking - the ticks }
+{ stay put under the cursor.                                               }
 procedure TSkiaVirtualTree.ApplyTrackTickFanout(const ACursorY: Single);
 var
-  I, J, LFirst, LLast, LCount: Integer;
-  LSlot, LShift, LPitch, LBlock: Single;
+  I, J, LFirst, LLast, LCount, LAnchor: Integer;
+  LSlot, LShift, LPitch, LBlock, LCenter, LBest, LDist: Single;
   LTrackTop, LTrackBottom: Single;
 begin
   if FTrackTicks.Count = 0 then
@@ -9480,6 +10600,27 @@ begin
   end;
   if (LFirst < 0) or (FMarkerFan <= 0.01) then
     Exit;
+  // Locate the in-range tick closest to the cursor; its contiguous cluster
+  // (neighbours no further than SKTREE_TICK_CLUSTER_GAP apart in true
+  // positions) is the one that fans. Other clusters inside the capture
+  // radius stay at their true positions.
+  LBest := MaxSingle;
+  LAnchor := LFirst;
+  for I := LFirst to LLast do
+  begin
+    LDist := Abs(FTrackTicks.List[I].TrueY - ACursorY);
+    if LDist < LBest then
+    begin
+      LBest := LDist;
+      LAnchor := I;
+    end;
+  end;
+  LFirst := LAnchor;
+  LLast := LAnchor;
+  while (LLast + 1 < FTrackTicks.Count) and (Abs(FTrackTicks.List[LLast + 1].TrueY - FTrackTicks.List[LLast].TrueY) <= SKTREE_TICK_CLUSTER_GAP) do
+    Inc(LLast);
+  while (LFirst - 1 >= 0) and (Abs(FTrackTicks.List[LFirst].TrueY - FTrackTicks.List[LFirst - 1].TrueY) <= SKTREE_TICK_CLUSTER_GAP) do
+    Dec(LFirst);
   LCount := LLast - LFirst + 1;
   // A lone tick in range has no neighbour to fan out against.
   if LCount < 2 then
@@ -9487,29 +10628,34 @@ begin
 
   LTrackTop := ContentTop + 3;
   LTrackBottom := ContentTop + ViewHeight - 3;
+  // Fixed anchor: the midpoint of the cluster's outermost true positions.
+  // It does not move with the cursor, so the fanned ticks stay exactly
+  // where DrawTrackMarkers painted them while the user aims at them.
+  LCenter := (FTrackTicks.List[LFirst].TrueY + FTrackTicks.List[LLast].TrueY) / 2;
   // One pitch per tick; when the block cannot fit between the track
   // bounds the pitch squeezes instead so the fan never leaves the track.
   LPitch := SKTREE_TICK_FAN_PITCH;
   if LCount * LPitch > (LTrackBottom - LTrackTop) then
     LPitch := (LTrackBottom - LTrackTop) / LCount;
   LBlock := (LCount - 1) / 2 * LPitch;
-  // Slots are centered on the cursor, shifted as a whole when that would
-  // push the block past either track bound.
+  // Slots are centered on the cluster midpoint, shifted as a whole when
+  // that would push the block past either track bound.
   LShift := 0;
-  if ACursorY - LBlock < LTrackTop then
-    LShift := LTrackTop - (ACursorY - LBlock)
-  else if ACursorY + LBlock > LTrackBottom then
-    LShift := LTrackBottom - (ACursorY + LBlock);
+  if LCenter - LBlock < LTrackTop then
+    LShift := LTrackTop - (LCenter - LBlock)
+  else if LCenter + LBlock > LTrackBottom then
+    LShift := LTrackBottom - (LCenter + LBlock);
   for J := 0 to LCount - 1 do
   begin
-    LSlot := EnsureRange(ACursorY + (J - (LCount - 1) / 2) * LPitch + LShift, LTrackTop, LTrackBottom);
+    LSlot := EnsureRange(LCenter + (J - (LCount - 1) / 2) * LPitch + LShift, LTrackTop, LTrackBottom);
     // Glide from the true proportional position into the fanned slot.
     FTrackTicks.List[LFirst + J].DrawY := FTrackTicks.List[LFirst + J].TrueY + (LSlot - FTrackTicks.List[LFirst + J].TrueY) * FMarkerFan;
   end;
 end;
 { Index of the tick at the given position against the fanned-out display }
-{ positions (the fan is recomputed for the click position, so a hovered  }
-{ cluster resolves to exactly the tick under the cursor); -1 on a miss.  }
+{ positions. The fan anchors on the fixed cluster midpoint, so the slots }
+{ computed here are identical to the ones DrawTrackMarkers painted while }
+{ the cursor hovered the same cluster - hovered ticks stay put on click. }
 function TSkiaVirtualTree.TrackTickAt(const AX, AY: Single): Integer;
 var
   I: Integer;
@@ -9573,8 +10719,10 @@ begin
       ACanvas.DrawRoundRect(RectF(Width - 12, FTrackTicks.List[I].DrawY - 1.4, Width - 4, FTrackTicks.List[I].DrawY + 1.4), 1.4, 1.4, FPaintFill);
   end;
 end;
-{ Caption tooltip of the tick under the cursor, anchored to its current }
-{ display position so it follows the fanned tick.                       }
+{ Caption tooltip of the tick under the cursor. With hoTrackTicks active the }
+{ tick is already a hover target of the shared hint pipeline (UpdateHintHover }
+{ resolves it first), so this legacy painter only runs when the option is    }
+{ off - keeping the old behaviour available for custom setups.               }
 procedure TSkiaVirtualTree.DrawTrackTickTooltip(const ACanvas: ISkCanvas);
 var
   LCaption, LText: string;
@@ -9583,6 +10731,8 @@ var
 begin
   if (FHotTrackTickIndex < 0) or (FHotTrackTickIndex >= FTrackTicks.Count) then
     Exit;
+  if hoTrackTicks in FHintOptions then
+    Exit; // the shared hint renderer owns the tick caption
   if FTrackTicks.List[FHotTrackTickIndex].Node = nil then
     Exit;
   LAlpha := FDrawOpacity;
@@ -9664,6 +10814,406 @@ begin
   end;
   FHotTrackTickIndex := LHot;
 end;
+{ -------------------------------------------------------------------------- }
+{ Custom Skia hints                                                           }
+{ -------------------------------------------------------------------------- }
+
+{ Drops the running hint immediately. Called on target changes, clicks, wheel }
+{ scrolls and DoMouseLeave; the next hover starts a fresh delay cycle.        }
+procedure TSkiaVirtualTree.ResetHint;
+begin
+  if FHint.Target = htNone then
+    Exit;
+  FHint.Target := htNone;
+  FHint.Node := nil;
+  FHint.Column := -1;
+  FHint.Text := '';
+  FHint.Shown := False;
+  VisualChanged;
+end;
+
+{ Greedy word wrap of AText into lines no wider than FHintMaxWidth; the      }
+{ result joins the lines with #10 so DrawHint can walk them cheaply. Words   }
+{ longer than the whole budget are hard-split so the panel never overflows.  }
+function TSkiaVirtualTree.WrapHintText(const AText: string): string;
+var
+  LLines: TStringList;
+  LLine, LWord, LRest: string;
+
+  { Hard-splits a word wider than the budget, appending complete chunks; }
+  { the final fitting remainder becomes a line of its own.               }
+  procedure SplitLongWord(const AWord: string);
+  var
+    LChunk: string;
+  begin
+    LRest := AWord;
+    while TextWidth(LRest) > FHintMaxWidth - 2 * SKTREE_HINT_PAD_X do
+    begin
+      LChunk := '';
+      while (LRest <> '') and (TextWidth(LChunk + LRest[1]) <= FHintMaxWidth - 2 * SKTREE_HINT_PAD_X) do
+      begin
+        LChunk := LChunk + LRest[1];
+        Delete(LRest, 1, 1);
+      end;
+      if LChunk = '' then
+      begin
+        LChunk := LRest;
+        LRest := '';
+      end;
+      LLines.Add(LChunk);
+    end;
+    if LRest <> '' then
+      LLines.Add(LRest);
+  end;
+
+begin
+  Result := '';
+  if AText = '' then
+    Exit;
+  LLines := TStringList.Create;
+  try
+    LLine := '';
+    for LWord in AText.Split([' ']) do
+    begin
+      if TextWidth(LWord) > FHintMaxWidth - 2 * SKTREE_HINT_PAD_X then
+      begin
+        // Close the running line first, then split the oversized word.
+        if LLine <> '' then
+        begin
+          LLines.Add(LLine);
+          LLine := '';
+        end;
+        SplitLongWord(LWord);
+        Continue;
+      end;
+      if LLine = '' then
+        LLine := LWord
+      else if TextWidth(LLine + ' ' + LWord) <= FHintMaxWidth - 2 * SKTREE_HINT_PAD_X then
+        LLine := LLine + ' ' + LWord
+      else
+      begin
+        LLines.Add(LLine);
+        LLine := LWord;
+      end;
+    end;
+    if LLine <> '' then
+      LLines.Add(LLine);
+    Result := string.Join(#10, LLines.ToStringArray);
+  finally
+    LLines.Free;
+  end;
+end;
+
+{ Resolves the hover target under the cursor (cell, header, footer or       }
+{ scrollbar tick) and manages the delay timer: a new target restarts it, the }
+{ same target keeps it running. Runs on the UI thread inside MouseMove under }
+{ FTreeLock; everything it touches is plain data, so the worker only reads   }
+{ the resulting FHint record while rendering.                                }
+procedure TSkiaVirtualTree.UpdateHintHover(const AX, AY: Single);
+var
+  LTarget: TSkHintTarget;
+  LNode: PVirtualNode;
+  LColumn: Integer;
+  LInToggle, LInCheck: Boolean;
+  LText: string;
+  LAllow: Boolean;
+  LCustomHint: Boolean;
+  LTruncated: Boolean;
+  LRect, LCellRect: TRectF;
+  LColumnIndex, LIndex: Integer;
+  LBorder: TAlphaColor;
+begin
+  if not (hoShowHints in FHintOptions) then
+  begin
+    ResetHint;
+    Exit;
+  end;
+  LTarget := htNone;
+  LNode := nil;
+  LColumn := -1;
+  LBorder := 0;
+  LText := '';
+
+  // Scrollbar tick captions run through the same hint pipeline.
+  if (hoTrackTicks in FHintOptions) and FShowScrollBars and
+     (AX >= Width - SKTREE_SCROLLBAR_WIDTH - 8) and (AX <= Width) and
+     (AY >= ContentTop) and (AY <= ContentTop + ViewHeight) then
+  begin
+    LIndex := TrackTickAt(AX, AY);
+    if LIndex >= 0 then
+    begin
+      LTarget := htTrackTick;
+      LNode := FTrackTicks.List[LIndex].Node;
+      LColumn := -1;
+    end;
+  end;
+
+  // Header cells.
+  if (LTarget = htNone) and (hoHeaderHints in FHintOptions) and
+     FHeaderVisible and (FColumns.Count > 0) and (AY < FHeaderHeight) then
+  begin
+    LColumnIndex := ColumnAtScreenX(AX);
+    if LColumnIndex >= 0 then
+    begin
+      LTarget := htHeader;
+      LNode := nil;
+      LColumn := LColumnIndex;
+    end;
+  end;
+
+  // Footer cells.
+  if (LTarget = htNone) and (hoFooterHints in FHintOptions) and
+     FooterVisible and (AY >= FooterTop) then
+  begin
+    if HitTestFooter(AX, AY, LColumnIndex) then
+    begin
+      LTarget := htFooter;
+      LNode := nil;
+      LColumn := LColumnIndex;
+    end;
+  end;
+
+  // Data cells (including the toggle / check zones of the main column).
+  if (LTarget = htNone) and (AY >= ContentTop) and (AY < FooterTop) and
+     GetHitInfo(AX, AY, LNode, LColumn, LInToggle, LInCheck) and (LNode <> nil) then
+    LTarget := htCell;
+
+  if LTarget = htNone then
+  begin
+    ResetHint;
+    Exit;
+  end;
+
+  // Same target: keep the running timer, only hoFollowCursor moves the panel.
+  if (FHint.Target = LTarget) and (FHint.Node = LNode) and (FHint.Column = LColumn) then
+  begin
+    if (hoFollowCursor in FHintOptions) and FHint.Shown then
+    begin
+      FHint.Anchor := PointF(AX + SKTREE_HINT_OFFSET, AY + SKTREE_HINT_OFFSET);
+      VisualChanged;
+    end;
+    Exit;
+  end;
+
+  // New target: reset and arm the delay timer.
+  FHint.Target := LTarget;
+  FHint.Node := LNode;
+  FHint.Column := LColumn;
+  FHint.Anchor := PointF(AX + SKTREE_HINT_OFFSET, AY + SKTREE_HINT_OFFSET);
+  FHint.StartStamp := FAnimClock;
+  FHint.RevealStamp := -1;
+  FHint.Shown := False;
+  FHint.Text := '';
+
+  // Resolve the border color of the hovered area (Colors.HintBorder = 0 is
+  // the sentinel for "follow the active hot border color").
+  if FColors.HintBorder <> 0 then
+    LBorder := FColors.HintBorder
+  else
+    case LTarget of
+      htCell, htTrackTick:
+        LBorder := FColors.CellHotBorder;
+      htHeader:
+        LBorder := FColors.HeaderHotBorder;
+      htFooter:
+        LBorder := FColors.FooterHotBorder;
+    else
+      LBorder := FColors.RowHotBorder;
+    end;
+  if LBorder = 0 then
+    LBorder := FColors.HotTrackColor;
+  FHint.BorderColor := LBorder;
+
+  // Resolve the text right away so the delay only times the reveal.
+  LAllow := True;
+  LText := '';
+  // Remembers whether OnGetHint supplied its own text: an explicit hint text
+  // always shows, even with hoTruncatedOnly active.
+  LCustomHint := False;
+  if Assigned(FOnGetHint) then
+  begin
+    FOnGetHint(Self, LNode, LColumn, LText, LAllow);
+    if not LAllow then
+    begin
+      FHint.Target := htNone;
+      Exit;
+    end;
+    LCustomHint := LText <> '';
+  end;
+  // An explicit OnGetHint text always shows, even with hoTruncatedOnly.
+  if LText = '' then
+    case LTarget of
+      htCell:
+        LText := GetNodeText(LNode, LColumn);
+      htTrackTick:
+        LText := GetNodeText(LNode, FMainColumn);
+      htHeader:
+        if (LColumn >= 0) and (LColumn < FColumns.Count) then
+          LText := FColumns[LColumn].Text;
+      htFooter:
+        begin
+          LText := '';
+          if Assigned(FOnGetFooterText) then
+            FOnGetFooterText(Self, LColumn, LText);
+        end;
+    end;
+
+  // hoTruncatedOnly: data cells only hint when the text does not fit. The
+  // check runs only when OnGetHint did not supply its own text, so an
+  // explicit custom hint on an untruncated data cell still opens.
+  if (LTarget = htCell) and (not LCustomHint) and (hoTruncatedOnly in FHintOptions) then
+  begin
+    LTruncated := False;
+    LCellRect := CellRect(LNode, LColumn);
+    if not LCellRect.IsEmpty then
+    begin
+      if (LColumn = FMainColumn) and (FColumns.VisibleCount > 0) then
+      begin
+        // The main column starts right of the expander / check / icon zones.
+        LIndex := VisibleIndexOf(LNode);
+        if LIndex >= 0 then
+        begin
+          LRect := RectF(
+            LCellRect.Left + 4 + (FVisibleLevels[LIndex] + 1) * FIndentWidth +
+            SKTREE_TOGGLE_AREA + SKTREE_CHECK_AREA + IfThen(FShowIcons, SKTREE_ICON_AREA, 0) + SKTREE_CELL_HPADDING,
+            LCellRect.Top, LCellRect.Right - SKTREE_CELL_HPADDING, LCellRect.Bottom);
+          LTruncated := TextWidth(GetNodeText(LNode, LColumn)) > LRect.Width;
+        end;
+      end
+      else
+        LTruncated := TextWidth(GetNodeText(LNode, LColumn)) > LCellRect.Width - 2 * SKTREE_CELL_HPADDING;
+    end;
+    if not LTruncated then
+    begin
+      FHint.Target := htNone;
+      Exit;
+    end;
+  end;
+
+  if LText = '' then
+    LText := GetNodeText(LNode, LColumn);
+  if LText = '' then
+  begin
+    FHint.Target := htNone;
+    Exit;
+  end;
+  FHint.Text := WrapHintText(LText);
+  VisualChanged;
+end;
+
+{ Advances the hint state machine on the worker thread: after HintDelay      }
+{ seconds of rest the panel appears and fades / slides / pops in over        }
+{ HintAnimDuration seconds (SkTEaseOutCubic). AnimationsActive keeps the     }
+{ worker awake until the reveal finished.                                    }
+procedure TSkiaVirtualTree.StepHint(const ADeltaSeconds: Double);
+begin
+  if FHint.Target = htNone then
+    Exit;
+  if not FHint.Shown then
+  begin
+    if (FHint.RevealStamp < 0) and (FAnimClock - FHint.StartStamp >= FHintDelay) then
+      FHint.RevealStamp := FAnimClock;
+    if FHint.RevealStamp >= 0 then
+    begin
+      FHint.Shown := True;
+      VisualChanged;
+    end;
+  end;
+end;
+
+{ Draws the hint panel as the topmost overlay: rounded rect with a subtle   }
+{ shadow, the resolved border color, and the word-wrapped text. The reveal   }
+{ animation applies the same effect math as the add-node effects (fade,      }
+{ vertical / horizontal slide, pop scale), eased by SkTEaseOutCubic and      }
+{ clamped inside the control bounds.                                         }
+procedure TSkiaVirtualTree.DrawHint(const ACanvas: ISkCanvas);
+var
+  LProgress, LEase, LAlpha, LScale: Single;
+  LRect: TRectF;
+  LCenter: TPointF;
+  LLines: TArray<string>;
+  LW, LH, LMaxW: Single;
+  I: Integer;
+  LLineY: Single;
+begin
+  if (FHint.Target = htNone) or (not FHint.Shown) or (FHint.Text = '') then
+    Exit;
+  if FHint.RevealStamp < 0 then
+    Exit;
+  LProgress := EnsureRange((FAnimClock - FHint.RevealStamp) / Max(0.01, FHintAnimDuration), 0, 1);
+  LEase := SkTEaseOutCubic(LProgress);
+  LAlpha := 1;
+
+  ACanvas.Save;
+  case FHintEffect of
+    aeFadeIn:
+      LAlpha := LEase;
+    aeSlideIn:
+      begin
+        // Slide in from below (+Y) and from the left (-X) like the add effect.
+        LAlpha := Min(1, LEase * 1.6);
+        ACanvas.Translate(-12 * (1 - LEase), 10 * (1 - LEase));
+      end;
+    aePopScale:
+      begin
+        LAlpha := Min(1, LProgress * 1.4);
+        LScale := 0.88 + 0.12 * LEase;
+        LCenter := PointF(FHint.Anchor.X, FHint.Anchor.Y);
+        ACanvas.Translate(LCenter.X, LCenter.Y);
+        ACanvas.Scale(LScale, LScale);
+        ACanvas.Translate(-LCenter.X, -LCenter.Y);
+      end;
+  end;
+
+  // Measure the wrapped lines to size the panel.
+  LLines := FHint.Text.Split([#10]);
+  LW := 0;
+  for I := 0 to High(LLines) do
+    LW := Max(LW, TextWidth(LLines[I]));
+  LW := Min(LW + 2 * SKTREE_HINT_PAD_X, FHintMaxWidth);
+  LH := Length(LLines) * (FFontLineHeight + SKTREE_HINT_LINE_GAP) +
+    2 * SKTREE_HINT_PAD_Y - SKTREE_HINT_LINE_GAP;
+  LRect := RectF(FHint.Anchor.X, FHint.Anchor.Y, FHint.Anchor.X + LW, FHint.Anchor.Y + LH);
+
+  // Clamp the panel inside the control bounds, preferring the other side of
+  // the anchor when it would overflow the right / bottom edge.
+  if LRect.Right > Width - 3 then
+    LRect.Offset(Width - 3 - LRect.Right, 0);
+  if LRect.Left < 3 then
+    LRect.Offset(3 - LRect.Left, 0);
+  if LRect.Bottom > Height - 3 then
+    LRect.Offset(0, Height - 3 - LRect.Bottom);
+  if LRect.Top < 3 then
+    LRect.Offset(0, 3 - LRect.Top);
+
+  // Subtle drop shadow behind the panel.
+  FPaintFill.Style := TSkPaintStyle.Fill;
+  FPaintFill.Color := SkTMulColor($FF000000, FDrawOpacity * LAlpha * 0.30);
+  ACanvas.DrawRoundRect(RectF(LRect.Left + 2, LRect.Top + 3, LRect.Right + 2, LRect.Bottom + 3),
+    SKTREE_HINT_RADIUS, SKTREE_HINT_RADIUS, FPaintFill);
+
+  // Panel background + 1 px border in the resolved hot border color.
+  FPaintFill.Color := SkTMulColor(FColors.HintBackground, FDrawOpacity * LAlpha);
+  ACanvas.DrawRoundRect(LRect, SKTREE_HINT_RADIUS, SKTREE_HINT_RADIUS, FPaintFill);
+  FPaintStroke.Style := TSkPaintStyle.Stroke;
+  FPaintStroke.StrokeWidth := 1;
+  FPaintStroke.Color := SkTMulColor(FHint.BorderColor, FDrawOpacity * LAlpha);
+  ACanvas.DrawRoundRect(LRect, SKTREE_HINT_RADIUS, SKTREE_HINT_RADIUS, FPaintStroke);
+
+  // Word-wrapped text lines.
+  FPaintFill.Style := TSkPaintStyle.Fill;
+  FPaintFill.Color := SkTMulColor(FColors.HintText, FDrawOpacity * LAlpha);
+  LMaxW := LRect.Width - 2 * SKTREE_HINT_PAD_X;
+  LLineY := LRect.Top + SKTREE_HINT_PAD_Y;
+  for I := 0 to High(LLines) do
+  begin
+    ACanvas.DrawSimpleText(EllipsizeText(LLines[I], LMaxW),
+      LRect.Left + SKTREE_HINT_PAD_X, LLineY - FFontAscent, FFont, FPaintFill);
+    LLineY := LLineY + FFontLineHeight + SKTREE_HINT_LINE_GAP;
+  end;
+  ACanvas.Restore;
+end;
+
 { -------------------------------------------------------------------------- }
 { Overlay scrollbars (VS Code / macOS style)                                  }
 { -------------------------------------------------------------------------- }
@@ -9776,12 +11326,23 @@ begin
     if (LScreenRight > 0) and (LScreenLeft < Width) then
     begin
       LRect := RectF(LScreenLeft, FooterTop, LScreenRight, Height);
+      // Footer hover per HotTrackParts: translucent fill, 1 px border and/or
+      // the dedicated hot font color of the hovered footer cell.
       if FHotTrack and FHotFooter and (FHotFooterColumn = I) then
       begin
-        // Hot footer cell: translucent HotTrackColor overlay.
-        FPaintFill.Style := TSkPaintStyle.Fill;
-        FPaintFill.Color := SkTMulColor(FColors.HotTrackColor, FDrawOpacity);
-        ACanvas.DrawRect(LRect, FPaintFill);
+        if htpFooterBackground in FHotTrackParts then
+        begin
+          FPaintFill.Style := TSkPaintStyle.Fill;
+          FPaintFill.Color := SkTMulColor(FColors.FooterHotBackground, FDrawOpacity);
+          ACanvas.DrawRect(LRect, FPaintFill);
+        end;
+        if htpFooterBorder in FHotTrackParts then
+        begin
+          FPaintStroke.Style := TSkPaintStyle.Stroke;
+          FPaintStroke.StrokeWidth := 1;
+          FPaintStroke.Color := SkTMulColor(FColors.FooterHotBorder, FDrawOpacity);
+          ACanvas.DrawRect(RectF(LRect.Left + 0.5, LRect.Top + 0.5, LRect.Right - 0.5, LRect.Bottom - 0.5), FPaintStroke);
+        end;
       end;
       if FShowGridLines then
       begin
@@ -9797,7 +11358,10 @@ begin
       if LText <> '' then
       begin
         FPaintFill.Style := TSkPaintStyle.Fill;
-        FPaintFill.Color := FColors.HeaderText;
+        if FHotTrack and FHotFooter and (FHotFooterColumn = I) and (htpFooterFont in FHotTrackParts) then
+          FPaintFill.Color := FColors.FooterHotText
+        else
+          FPaintFill.Color := FColors.HeaderText;
         LText := EllipsizeText(LText, Max(4, LRect.Width - 2 * SKTREE_CELL_HPADDING));
         ACanvas.Save;
         ACanvas.ClipRect(LRect);
