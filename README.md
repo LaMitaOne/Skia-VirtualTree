@@ -6,6 +6,7 @@ A modern, high-performance **virtualized TreeGrid control for FireMonkey (FMX) a
 
 <img height="600" alt="Unbenannt" src="https://github.com/user-attachments/assets/655bef04-6479-432d-891c-b7de04fdea17" />
 
+Sample Video: https://youtu.be/-ectqRxcu9M   
 
 Built to give Delphi developers **zero-boilerplate out-of-the-box usability** like a classic `TTreeView`, combined with **true data virtualization** (`100,000+` nodes), dual FMX/VCL support (`SKTREE_VCL` / `FRAMEWORK_VCL`), multi-column headers, built-in Skia cell editors and data gadgets, granular per-part hot-tracking, custom Skia hint balloons with appear animations, Delphi-style scrollbar bookmark markers, a configurable background render thread (default `120 FPS`, `15..240 FPS` + `AdaptiveFPS`), and smooth animations.
 
