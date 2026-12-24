@@ -1,4 +1,4 @@
-# SkiaVirtualTree v0.6
+# SkiaVirtualTree v0.61
 
 A modern, high-performance **virtualized TreeGrid control for FireMonkey (FMX) and VCL** written in pure **Delphi**, powered by **`TSkiaCustomThreadedBase`** and rendered 100% with **Skia4Delphi**.
 
@@ -83,6 +83,23 @@ Built to give Delphi developers **zero-boilerplate out-of-the-box usability** li
 
 
 ## Changelog
+
+### v0.61
+- Fixed property and UI changes waiting for mouse movement before redrawing
+- Fixed column drag ghost badge and drop indicator stalling during header reordering
+- Fixed HeaderVisible and ShowFooter affecting each other instead of toggling independently
+- Fixed missing horizontal row lines and low dark-theme contrast for ShowGridLines
+- Fixed DefaultNodeHeight and layout changes not updating existing row heights and scroll bounds
+- Fixed ParticleSize being ignored during delete particle spawning
+- Fixed combo popup selections not being applied to the target cell
+- Fixed missing left text padding and inverted closed/open chevron direction in combo cells
+- Fixed DeleteSelectedNodes jumping focus and selection to row 0 instead of the next row (or row above at the bottom, leaving index 0 unselected)
+- Fixed off-by-one VCL Ctrl+A..Z shortcut character mapping
+- Fixed Shift+Click header sorting clearing secondary sort columns
+- Fixed stale hint node references after clearing or detaching nodes
+- Fixed OnScroll firing on the worker thread during animated scrolling
+- Fixed FMX demo checkboxes reading the previous IsChecked state and unsynchronized cross-thread access to FThumbCache
+
 
 ### v0.6
 
