@@ -1632,8 +1632,13 @@ var
   LInfo: PNodeInfo;
   I, LSeed: Integer;
 begin
-  { Deterministic pseudo activity history; the pipe-separated cell text
-    stays as fallback when this handler is not assigned. }
+  { Leave AValues empty when the cell already holds explicit samples (e.g.
+    '8|15|12|19|25' or '0|0|0|0|0') so DrawSparklineCell parses the text. }
+  if Trim(FTree.CellText[ANode, AColumn]) <> '' then
+    Exit;
+
+  { Deterministic pseudo activity history for rows without cell text;
+    remove the code below if empty cells should render no sparkline. }
   LInfo := NodeInfo(ANode, FTree);
   if LInfo <> nil then
     LSeed := LInfo.SparkSeed
@@ -1643,6 +1648,7 @@ begin
   for I := 0 to High(AValues) do
     AValues[I] := 10 + ((LSeed * 7919 + I * 104729) mod 40);
 end;
+
 
 procedure TForm1.TreeDrawNodeIcon(Sender: TObject; const ACanvas: ISkCanvas;
   ANode: PVirtualNode; const ARect: TRectF; var ADefaultDraw: Boolean);
