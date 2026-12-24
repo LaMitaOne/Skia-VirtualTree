@@ -18,7 +18,7 @@ interface
 uses
   System.SysUtils, System.Types, System.UITypes, System.Classes,
   System.Math, System.StrUtils, System.IOUtils, System.Diagnostics,
-  System.Generics.Collections, System.Skia,
+  System.Generics.Collections, System.SyncObjs, System.Skia,
   FMX.Types, FMX.Controls, FMX.Forms, FMX.Graphics, FMX.Dialogs,
   FMX.StdCtrls, FMX.Edit, FMX.Controls.Presentation, FMX.ListBox,
   FMX.TabControl, FMX.Layouts, FMX.Menus,
@@ -45,6 +45,9 @@ type
   private
     FTree: TSkiaVirtualTree;
     FThumbCache: TDictionary<string, ISkImage>;
+    { Guards FThumbCache: TreeDrawNodeIcon reads and fills it on the worker
+      thread while ClearClick / LoadFolderTree flush it on the UI thread. }
+    FThumbLock: TCriticalSection;
     FFindStartNode: PVirtualNode;
     FLastOpMs: Int64;
     FFilterEdit: TEdit;
@@ -351,6 +354,7 @@ begin
   OnDestroy := FormDestroy;
 
   FThumbCache := TDictionary<string, ISkImage>.Create;
+  FThumbLock := TCriticalSection.Create;
   FFindStartNode := nil;
   FLastOpMs := 0;
 
@@ -371,8 +375,16 @@ end;
 
 procedure TForm1.FormDestroy(Sender: TObject);
 begin
-  { The tree frees its nodes itself; the caches hold pure interfaces. }
-  FThumbCache.Free;
+  { The tree frees its nodes itself; the caches hold pure interfaces. The
+    lock guards the teardown against a worker frame that is still decoding
+    a thumbnail, and goes away last. }
+  FThumbLock.Enter;
+  try
+    FThumbCache.Free;
+  finally
+    FThumbLock.Leave;
+  end;
+  FThumbLock.Free;
 end;
 
 procedure TForm1.FormResize(Sender: TObject);
@@ -714,8 +726,9 @@ const
     Result.Text := ACaption;
     Result.IsChecked := ADefault;
     Result.Tag := ATag;
-    Result.OnClick := AOnClick;
+    Result.OnChange := AOnClick;
   end;
+
 
   { Button at the left or right slot of a two-column row, or full width. }
   function AddBtn(const ACaption: string; ATag: Integer; AFull: Boolean = False): TButton;
@@ -1275,7 +1288,12 @@ begin
   if ADir = '' then
     Exit;
   LWatch := TStopwatch.StartNew;
-  FThumbCache.Clear;
+  FThumbLock.Enter;
+  try
+    FThumbCache.Clear;
+  finally
+    FThumbLock.Leave;
+  end;
   FTree.BeginUpdate;
   try
     FTree.Clear;
@@ -1322,7 +1340,12 @@ var
 begin
   LWatch := TStopwatch.StartNew;
   FTree.Clear; // plays the clear effect
-  FThumbCache.Clear;
+  FThumbLock.Enter;
+  try
+    FThumbCache.Clear;
+  finally
+    FThumbLock.Leave;
+  end;
   FLastOpMs := LWatch.ElapsedMilliseconds;
   UpdateStatus;
 end;
@@ -1630,19 +1653,26 @@ var
 begin
   { Lazy thumbnail decode for image-file rows. OnDrawNodeIcon runs per
     painted (i.e. visible) row only, so off-screen files are never decoded;
-    every decoded ISkImage is cached by its full path. }
+    every decoded ISkImage is cached by its full path. The cache is shared
+    with the UI thread, so every access runs behind FThumbLock. }
   LInfo := NodeInfo(ANode, FTree);
   if (LInfo = nil) or (LInfo.ImagePath = '') then
     Exit; // keep the built-in folder / document vector glyph
 
-  if not FThumbCache.TryGetValue(LInfo.ImagePath, LImage) then
-  begin
-    try
-      LImage := TSkImage.MakeFromEncodedFile(LInfo.ImagePath);
-    except
-      LImage := nil;
+  LImage := nil;
+  FThumbLock.Enter;
+  try
+    if not FThumbCache.TryGetValue(LInfo.ImagePath, LImage) then
+    begin
+      try
+        LImage := TSkImage.MakeFromEncodedFile(LInfo.ImagePath);
+      except
+        LImage := nil;
+      end;
+      FThumbCache.Add(LInfo.ImagePath, LImage);
     end;
-    FThumbCache.Add(LInfo.ImagePath, LImage);
+  finally
+    FThumbLock.Leave;
   end;
   if LImage = nil then
     Exit;

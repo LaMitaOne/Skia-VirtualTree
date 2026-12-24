@@ -1,6 +1,6 @@
 {******************************************************************************}
 {                                                                              }
-{  uSkiaVirtualTree v0.6                                                        }
+{  uSkiaVirtualTree v0.61                                                        }
 {                                                                              }
 {  A modern, high-performance virtualized TreeGrid control for FireMonkey,     }
 {  rendered 100% with Skia (Skia4Delphi / FMX.Skia, RAD Studio 11.2+/12/13).   }
@@ -561,7 +561,7 @@ type
     property Background: TAlphaColor read FBackground write SetBackground default $FF17171F;
     property CheckMark: TAlphaColor read FCheckMark write SetCheckMark default $FF5B8CFF;
     property FocusBorderColor: TAlphaColor read FFocusBorderColor write SetFocusBorderColor default $FF5B8CFF;
-    property GridLine: TAlphaColor read FGridLine write SetGridLine default $FF262631;
+    property GridLine: TAlphaColor read FGridLine write SetGridLine default $FF38384A;
     property HeaderBackground: TAlphaColor read FHeaderBackground write SetHeaderBackground default $FF121218;
     property HeaderBorder: TAlphaColor read FHeaderBorder write SetHeaderBorder default $FF33333F;
     property HeaderHot: TAlphaColor read FHeaderHot write SetHeaderHot default $FF262631;
@@ -964,6 +964,7 @@ type
     // --- threading ------------------------------------------------------------
     FTreeLock: TCriticalSection;   // guards structure + animations + paint data
     FNeedsRepaint: Boolean;        // a frame is required before the worker sleeps
+    FFollowupFrames: Integer;      // render cycles still owed after a state change
     FSleepPending: Boolean;
     FRenderParked: Boolean;        // worker currently waiting on FWakeEvent
     FWakeEvent: TEvent;            // sleeps the worker when nothing is animated
@@ -1721,7 +1722,7 @@ begin
   FBackground := $FF17171F;
   FCheckMark := $FF5B8CFF;
   FFocusBorderColor := $FF5B8CFF;
-  FGridLine := $FF262631;
+  FGridLine := $FF38384A;
   FHeaderBackground := $FF121218;
   FHeaderBorder := $FF33333F;
   FHeaderHot := $FF262631;
@@ -2615,6 +2616,7 @@ begin
   FTreeLock := TCriticalSection.Create;
   FWakeEvent := TEvent.Create(nil, False, False, '');
   FNeedsRepaint := True;
+  FFollowupFrames := 0;
   FRenderParked := False;
   FShuttingDown := False;
   TargetFPS := SKTREE_TARGET_FPS;
@@ -2734,6 +2736,10 @@ begin
   if (csDestroying in ComponentState) or FShuttingDown then
     Exit;
   FNeedsRepaint := True;
+  // A state change owes extra render cycles after the current one so the
+  // UI thread composites the snapshot the base class publishes only after
+  // RenderEffect returns.
+  FFollowupFrames := 2;
   NotifyActivity;
   if FUpdateCount = 0 then
     RequestRender
@@ -2752,6 +2758,10 @@ begin
   if (csDestroying in ComponentState) or FShuttingDown then
     Exit;
   FNeedsRepaint := True;
+  // A state change owes extra render cycles after the current one so the
+  // UI thread composites the snapshot the base class publishes only after
+  // RenderEffect returns.
+  FFollowupFrames := 2;
   if not Active then
     Active := True;
   if FWakeEvent <> nil then
@@ -2835,11 +2845,16 @@ begin
   end;
 end;
 
-{ Base hook: runs on the worker thread. Paints one frame of the tree. }
-{ The worker parks on FWakeEvent only when the painted frame is complete, }
-{ no animation is running and no further frame was requested in the }
-{ meantime; that wait is the 0% idle state. The event is auto-reset, so a }
-{ RequestRender arriving during the wait releases exactly one loop pass. }
+{ Base hook: runs on the worker thread. Paints one frame of the tree and }
+{ hands the finished back buffer to the UI thread for compositing. The base }
+{ class publishes a painted frame as the current snapshot only after this }
+{ method returns, so the composite request for a frame belongs to a later }
+{ pass: while follow-up cycles are owed after a state change the loop keeps }
+{ running, and only when the painted frame is complete, no follow-up cycle }
+{ is owed, no animation is running and no further frame was requested does }
+{ the worker park on FWakeEvent; that wait is the 0% idle state. The event }
+{ is auto-reset, so a RequestRender arriving during the wait releases }
+{ exactly one loop pass. }
 procedure TSkiaVirtualTree.RenderEffect(const ACanvas: ISkCanvas; const ADest: TRectF; const ATime: Double);
 begin
   if FShuttingDown then
@@ -2847,18 +2862,41 @@ begin
 
   FTreeLock.Enter;
   try
-    PaintTree(ACanvas, ADest);
+    // Clear the flag before the paint: a VisualChanged raised by any callback
+    // while PaintTree runs re-marks the frame as pending, so the worker does
+    // not park over a state change that arrived mid-paint.
     FNeedsRepaint := False;
+    PaintTree(ACanvas, ADest);
   finally
     FTreeLock.Leave;
   end;
 
-  // Park only when everything has settled. FNeedsRepaint was cleared inside
-  // the lock; a VisualChanged/RequestRender that ran after the paint still
-  // sees FNeedsRepaint = True here (it re-sets the flag before waking), so
-  // the wait is skipped and the fresh state is painted in the next pass.
-  if (not FNeedsRepaint) and (not AnimationsActive) and (not FShuttingDown) then
+  // A state change still owes render cycles: the snapshot painted above is
+  // published by the base class only after this method returns, so the UI
+  // thread needs a composite request from a later pass to blit it. Spend one
+  // owed cycle per pass and keep the render loop awake.
+  if FFollowupFrames > 0 then
   begin
+    Dec(FFollowupFrames);
+    QueueRedraw;
+    Exit;
+  end;
+
+  // An animation is still running or another frame was requested mid-paint:
+  // composite the published snapshot and take another pass instead of parking.
+  if FNeedsRepaint or AnimationsActive then
+  begin
+    QueueRedraw;
+    Exit;
+  end;
+
+  // Everything has settled: hand the last published frame to the UI thread
+  // and park. A VisualChanged/RequestRender that ran during or after the
+  // paint sees FNeedsRepaint = True (it re-sets the flag before waking), so
+  // the wait is skipped and the fresh state is painted in the next pass.
+  if (not FNeedsRepaint) and (FFollowupFrames = 0) and (not AnimationsActive) and (not FShuttingDown) then
+  begin
+    QueueRedraw;
     FWakeEvent.WaitFor(INFINITE);
     // The wake promised a frame; make sure the pass that follows paints even
     // if the requester only set the event without touching FNeedsRepaint.
@@ -2932,7 +2970,7 @@ begin
       FColors.FooterHotBackground := $2600FFFF;
       FColors.FooterHotBorder := $8C00FFFF;
       FColors.FooterHotText := $FF9FF7FF;
-      FColors.GridLine := $FF262631;
+      FColors.GridLine := $FF38384A;
       FColors.HeaderBackground := $FF121218;
       FColors.HeaderBorder := $FF33333F;
       FColors.HeaderHot := $FF262631;
@@ -3076,7 +3114,13 @@ end;
 procedure TSkiaVirtualTree.SetHeaderFont(const AValue: TFont);
 begin
   if AValue <> nil then
+  begin
+    // Assign runs HeaderFontChanged (font rebuild + repaint request) through
+    // OnChange; the direct VisualChanged keeps the repaint request on the
+    // setter path itself, whatever the framework reports for equal values.
     FHeaderFont.Assign(AValue);
+    VisualChanged;
+  end;
 end;
 { -------------------------------------------------------------------------- }
 { Published property setters / getters                                        }
@@ -3095,10 +3139,30 @@ begin
 end;
 
 procedure TSkiaVirtualTree.SetDefaultNodeHeight(const AValue: Single);
+var
+  LOldHeight: Single;
+  LNode: PVirtualNode;
 begin
   if not SameValue(FDefaultNodeHeight, AValue) then
   begin
+    LOldHeight := FDefaultNodeHeight;
     FDefaultNodeHeight := EnsureRange(AValue, 12, 400);
+    FTreeLock.Enter;
+    try
+      // Rows still carrying the previous default height follow the new value;
+      // individually measured nodes (OnMeasureItem, NodeHeight[]) keep theirs.
+      LNode := GetFirst;
+      while LNode <> nil do
+      begin
+        if SameValue(LNode.NodeHeight, LOldHeight) then
+          LNode.NodeHeight := FDefaultNodeHeight;
+        LNode := GetNext(LNode);
+      end;
+      RebuildVisibleCache;
+      ScrollTargetChanged;
+    finally
+      FTreeLock.Leave;
+    end;
     VisualChanged;
   end;
 end;
@@ -3113,7 +3177,13 @@ procedure TSkiaVirtualTree.SetHeaderHeight(const AValue: Single);
 begin
   if not SameValue(FHeaderHeight, AValue) then
   begin
-    FHeaderHeight := EnsureRange(AValue, 16, 128);
+    FTreeLock.Enter;
+    try
+      FHeaderHeight := EnsureRange(AValue, 16, 128);
+      ScrollTargetChanged;
+    finally
+      FTreeLock.Leave;
+    end;
     VisualChanged;
   end;
 end;
@@ -3122,7 +3192,13 @@ procedure TSkiaVirtualTree.SetHeaderVisible(const AValue: Boolean);
 begin
   if FHeaderVisible <> AValue then
   begin
-    FHeaderVisible := AValue;
+    FTreeLock.Enter;
+    try
+      FHeaderVisible := AValue;
+      ScrollTargetChanged;
+    finally
+      FTreeLock.Leave;
+    end;
     VisualChanged;
   end;
 end;
@@ -3131,7 +3207,13 @@ procedure TSkiaVirtualTree.SetShowFooter(const AValue: Boolean);
 begin
   if FShowFooter <> AValue then
   begin
-    FShowFooter := AValue;
+    FTreeLock.Enter;
+    try
+      FShowFooter := AValue;
+      ScrollTargetChanged;
+    finally
+      FTreeLock.Leave;
+    end;
     VisualChanged;
   end;
 end;
@@ -3140,7 +3222,13 @@ procedure TSkiaVirtualTree.SetFooterHeight(const AValue: Single);
 begin
   if not SameValue(FFooterHeight, AValue) then
   begin
-    FFooterHeight := EnsureRange(AValue, 16, 96);
+    FTreeLock.Enter;
+    try
+      FFooterHeight := EnsureRange(AValue, 16, 96);
+      ScrollTargetChanged;
+    finally
+      FTreeLock.Leave;
+    end;
     VisualChanged;
   end;
 end;
@@ -3227,9 +3315,15 @@ procedure TSkiaVirtualTree.SetFixedColumns(const AValue: Integer);
 begin
   if FFixedColumns <> AValue then
   begin
-    // Clamp to a sane range: never pin more columns than exist, and keep at
-    // least one scrollable column when space is tight.
-    FFixedColumns := EnsureRange(AValue, 0, Max(0, FColumns.Count - 1));
+    FTreeLock.Enter;
+    try
+      // Clamp to a sane range: never pin more columns than exist, and keep at
+      // least one scrollable column when space is tight.
+      FFixedColumns := EnsureRange(AValue, 0, Max(0, FColumns.Count - 1));
+      ScrollTargetChanged;
+    finally
+      FTreeLock.Leave;
+    end;
     VisualChanged;
   end;
 end;
@@ -3387,8 +3481,8 @@ begin
       finally
         FTreeLock.Leave;
       end;
-      VisualChanged;
     end;
+    VisualChanged;
   end;
 end;
 
@@ -3867,6 +3961,10 @@ begin
     FComboHotIndex := -1;
     FComboWasCaptured := False;
   end;
+  // The hint panel anchors to a row cell or a scrollbar tick of that row, so
+  // it dies with the node as well.
+  if (FHint.Node <> nil) and ((FHint.Node = ANode) or HasAsParent(ANode, FHint.Node)) then
+    ResetHint;
   // Hot sub-cell state dies with the node too.
   if (FHotNode <> nil) and ((FHotNode = ANode) or HasAsParent(ANode, FHotNode)) then
     FHotCellPartIndex := -1;
@@ -4042,7 +4140,7 @@ end;
 { smooth glide-up of the rows below.                                  }
 procedure TSkiaVirtualTree.DeleteSelectedNodes;
 var
-  I, LIndex: Integer;
+  I, LIndex, LNextVisIdx: Integer;
   LDeleteList: TList<PVirtualNode>;
   LNode, LParent: PVirtualNode;
   LNodeTop, LRemovedHeight: Single;
@@ -4055,8 +4153,16 @@ begin
   if (FSelectedList.Count = 0) or (FRoot = nil) then
     Exit;
 
+  LNextVisIdx := -1;
   FTreeLock.Enter;
   try
+    // Remember visible position before unlinking so we can pick the row
+    // sliding up into this slot (or the one above at the bottom), never index 0.
+    if FFocusedNode <> nil then
+      LNextVisIdx := VisibleIndexOf(FFocusedNode);
+    if (LNextVisIdx < 0) and (FSelectedList.Count > 0) then
+      LNextVisIdx := VisibleIndexOf(FSelectedList[0]);
+
     // Snapshot each *visible* selected node's screen rect before unlinking.
     // Descendants whose ancestor is also selected are skipped: they vanish
     // inside their parent's capture anyway and would double the budget.
@@ -4147,24 +4253,27 @@ begin
     // start at their old positions and settle smoothly.
     FDeleteAnimPending := True;
     StructureChanged;
+
+    if (FFocusedNode = nil) and (LNextVisIdx >= 0) and (FVisibleNodes.Count > 0) then
+    begin
+      if LNextVisIdx >= FVisibleNodes.Count then
+        LNextVisIdx := FVisibleNodes.Count - 1;
+      if LNextVisIdx > 0 then
+      begin
+        FFocusedNode := FVisibleNodes[LNextVisIdx];
+        FAnchorNode := FFocusedNode;
+        AddToSelection(FFocusedNode);
+      end
+      else
+        FAnchorNode := nil;
+    end;
   finally
     FTreeLock.Leave;
   end;
 
-  // Keep a sensible focus afterwards (outside the lock - may call events).
-  if FFocusedNode = nil then
-  begin
-    FTreeLock.Enter;
-    try
-      FFocusedNode := GetFirst;
-      if FFocusedNode <> nil then
-        AddToSelection(FFocusedNode);
-    finally
-      FTreeLock.Leave;
-    end;
-  end;
   VisualChanged;
 end;
+
 
 procedure TSkiaVirtualTree.DeleteNode(ANode: PVirtualNode);
 var
@@ -4297,6 +4406,8 @@ begin
   FExpandAnim.Active := False;
   FExpandAnim.Node := nil;
   FExpandAnim.Image := nil;
+  // The hint panel may point at any row of the discarded tree as well.
+  ResetHint;
   // The combo popup cannot outlive the tree content it points at.
   if FComboVisible then
   begin
@@ -4723,9 +4834,7 @@ end;
 
 function TSkiaVirtualTree.ContentTop: Single;
 begin
-  // No columns => no header, even if HeaderVisible is True: nothing would be
-  // shown inside it except an empty dark bar.
-  if FHeaderVisible and (FColumns <> nil) and (FColumns.Count > 0) then
+  if FHeaderVisible then
     Result := FHeaderHeight
   else
     Result := 0;
@@ -4770,13 +4879,13 @@ end;
 { and only rendered when there is room above it.                        }
 function TSkiaVirtualTree.FooterVisible: Boolean;
 begin
-  Result := FShowFooter and (Height > ContentTop + FFooterHeight + 8);
+  Result := FShowFooter;
 end;
 
 function TSkiaVirtualTree.FooterTop: Single;
 begin
-  if FooterVisible then
-    Result := Height - FFooterHeight
+  if FShowFooter then
+    Result := Max(0, Height - FFooterHeight)
   else
     Result := Height;
 end;
@@ -5034,26 +5143,46 @@ end;
 { Direct write access to the stored texts, used by NodeText/CellText and }
 { the AddChild overloads.                                                  }
 procedure TSkiaVirtualTree.SetNodeCaption(ANode: PVirtualNode; const ACaption: string);
+var
+  LChanged: Boolean;
 begin
   if ANode = nil then
     Exit;
   FTreeLock.Enter;
-  ANode.Caption := ACaption;
-  FTreeLock.Leave;
+  try
+    LChanged := ANode.Caption <> ACaption;
+    if LChanged then
+      ANode.Caption := ACaption;
+  finally
+    FTreeLock.Leave;
+  end;
+  if LChanged then
+    VisualChanged;
 end;
 
 procedure TSkiaVirtualTree.SetNodeSubText(ANode: PVirtualNode; AColumn: Integer; const AText: string);
+var
+  LChanged: Boolean;
 begin
   if (ANode = nil) or (AColumn <= 0) then
     Exit;
   FTreeLock.Enter;
   try
     if AColumn - 1 >= Length(ANode.SubTexts) then
-      SetLength(ANode.SubTexts, AColumn);
-    ANode.SubTexts[AColumn - 1] := AText;
+      LChanged := True
+    else
+      LChanged := ANode.SubTexts[AColumn - 1] <> AText;
+    if LChanged then
+    begin
+      if AColumn - 1 >= Length(ANode.SubTexts) then
+        SetLength(ANode.SubTexts, AColumn);
+      ANode.SubTexts[AColumn - 1] := AText;
+    end;
   finally
     FTreeLock.Leave;
   end;
+  if LChanged then
+    VisualChanged;
 end;
 
 function TSkiaVirtualTree.GetNodeText0(ANode: PVirtualNode): string;
@@ -6482,8 +6611,10 @@ begin
       end;
       if LCenters <> FHeaderInsertIndex then
         FHeaderInsertIndex := LCenters;
+      VisualChanged;
       Exit;
     end;
+
 
     // 4) Scrollbar thumb drag.
     if FBarDragKind = bkVertical then
@@ -6772,11 +6903,11 @@ begin
           LSortDirection := sdDescending;
         if (ssShift in Shift) and (FColumns.VisibleCount > 1) then
         begin
-          // Multi-column sort: apply the secondary keys first (in reverse
-          // activation order), then the clicked column as primary key. The
-          // stable merge sort preserves each level's ordering, producing a
+          // Multi-column sort: the clicked column becomes the primary key
+          // while previously sorted columns stay active as secondary keys
+          // (their SortDirection values are kept, not reset). The stable
+          // merge sort preserves each level's ordering, producing a
           // lexicographic (col_primary, col_secondary, ...) result.
-          SortTree(LOldIndex, LSortDirection, True, False);
           for I := 0 to FColumns.Count - 1 do
             if (I <> LOldIndex) and (FColumns[I].SortDirection <> sdNone) then
               SortTree(I, FColumns[I].SortDirection, True, False);
@@ -7073,7 +7204,7 @@ begin
   else if (Key >= Ord('A')) and (Key <= Ord('Z')) and not (ssCtrl in Shift) then
     LKeyChar := WideChar(Ord('a') + Key - Ord('A'))
   else if (Key >= Ord('A')) and (Key <= Ord('Z')) then
-    LKeyChar := WideChar(Key - Ord('A') + 2); // Ctrl+letter control character
+    LKeyChar := WideChar(Key - Ord('A') + 1); // Ctrl+letter control character
   else if Key = SKVT_VK_SPACE then
     LKeyChar := ' ';
   {$IFDEF SKVT_VCL}
@@ -8006,13 +8137,13 @@ end;
 { Animation driver (runs on the worker thread under FTreeLock)               }
 { -------------------------------------------------------------------------- }
 
-{ True while anything still moves: scroll physics, expand/overlay anims, }
+{ True while anything still moves: scroll physics, expand/overlay anims,   }
 { per-node slide offsets, particles, scrollbar fade, search badge, a       }
-{ running drag or a pending / animating custom hint. The worker thread     }
-{ sleeps only when this is False.                                          }
+{ running drag, a pending / animating custom hint or render cycles owed by }
+{ a state change. The worker thread sleeps only when this is False.        }
 function TSkiaVirtualTree.AnimationsActive: Boolean;
 begin
-  Result := (Abs(FTargetScrollY - FScrollY) > 0.1) or (Abs(FTargetScrollX - FScrollX) > 0.1) or (Abs(FScrollVelY) > 0.5) or (Abs(FScrollVelX) > 0.5) or FExpandAnim.Active or (FOverlayAnims.Count > 0) or (FSlideAnimCount > 0) or (FParticles.Count > 0) or (FScrollbarAlpha > 0.01) or ((FMarkerFan > 0.01) and (FMarkerFan < 0.99)) or (FSearchText <> '') or FDragActive or
+  Result := (FFollowupFrames > 0) or (Abs(FTargetScrollY - FScrollY) > 0.1) or (Abs(FTargetScrollX - FScrollX) > 0.1) or (Abs(FScrollVelY) > 0.5) or (Abs(FScrollVelX) > 0.5) or FExpandAnim.Active or (FOverlayAnims.Count > 0) or (FSlideAnimCount > 0) or (FParticles.Count > 0) or (FScrollbarAlpha > 0.01) or ((FMarkerFan > 0.01) and (FMarkerFan < 0.99)) or (FSearchText <> '') or FDragActive or
     // A hint is pending while its delay runs or its reveal animates.
     ((FHint.Target <> htNone) and ((not FHint.Shown) or (FHint.RevealStamp < 0) or (FAnimClock - FHint.RevealStamp < FHintAnimDuration)));
 end;
@@ -8020,6 +8151,7 @@ end;
 procedure TSkiaVirtualTree.StepAnimations(const ADeltaSeconds: Double);
 var
   LBeforeX, LBeforeY: Single;
+  LScrollX, LScrollY: Single;
   LK: Single;
   I: Integer;
   LNode: PVirtualNode;
@@ -8098,8 +8230,22 @@ begin
 
   if (not SameValue(LBeforeX, FScrollX)) or (not SameValue(LBeforeY, FScrollY)) then
   begin
+    // OnScroll handlers are user code and may touch controls, so the event
+    // is dispatched to the main thread like every other interaction event;
+    // the position values travel as copies because the worker keeps moving.
     if Assigned(FOnScroll) then
-      FOnScroll(Self, FScrollX, FScrollY);
+    begin
+      LScrollX := FScrollX;
+      LScrollY := FScrollY;
+      TThread.Queue(nil,
+        procedure
+        begin
+          if (csDestroying in ComponentState) or FShuttingDown then
+            Exit;
+          if Assigned(FOnScroll) then
+            FOnScroll(Self, LScrollX, LScrollY);
+        end);
+    end;
     // Scrolling moved the rows under the inline editor: re-place it on the
     // main thread. The TEdit itself never leaves the UI thread.
     if (FEditorState = tesEditing) and (FEditor <> nil) then
@@ -8385,7 +8531,7 @@ begin
 
   LW := LPixmap.Width;
   LH := LPixmap.Height;
-  LStep := SKTREE_PARTICLE_STEP; // fixed 2x2 grid: one grain per sampled pixel
+  LStep := EnsureRange(FEffects.ParticleSize, 1, 8); // sampling grid in px
 
   // Candidate background palette: pixels close to any of these are treated
   // as row chrome, not as ink. Sampling interior points of the capture (well
@@ -8545,7 +8691,8 @@ begin
 
     if FHeaderVisible and (FColumns.Count > 0) then
       DrawHeader(ACanvas);
-    DrawFooter(ACanvas);
+    if FShowFooter then
+      DrawFooter(ACanvas);
     DrawDragImage(ACanvas);
     DrawSearchBadge(ACanvas);
     DrawScrollbars(ACanvas);
@@ -8981,6 +9128,17 @@ begin
         end;
       end;
     end;
+  end;
+
+  // Horizontal grid line at the lower edge of every row, drawn inside the
+  // vertical gap so it stays clear of the rounded row backgrounds above and
+  // below.
+  if FShowGridLines then
+  begin
+    FPaintStroke.Style := TSkPaintStyle.Stroke;
+    FPaintStroke.StrokeWidth := 1;
+    FPaintStroke.Color := SkTMulColor(FColors.GridLine, LRowAlpha * 0.8);
+    ACanvas.DrawLine(LRect.Left + 2, LRect.Bottom - 0.5, LRect.Right - 2, LRect.Bottom - 0.5, FPaintStroke);
   end;
 
   // ---- Bookmark indicator -----------------------------------------------------
@@ -9551,7 +9709,7 @@ var
   LText: string;
   LInsertX: Single;
 begin
-  if (FColumns = nil) or (FColumns.Count = 0) then
+  if (not FHeaderVisible) or (FColumns = nil) or (FColumns.Count = 0) then
     Exit; // nothing to render - avoid an empty header bar
   FPaintFill.Style := TSkPaintStyle.Fill;
   FPaintFill.Color := FColors.HeaderBackground;
@@ -9967,24 +10125,36 @@ end;
 procedure TSkiaVirtualTree.CloseComboPopup(const ACommit: Boolean);
 var
   LIndex: Integer;
+  LNode: PVirtualNode;
+  LColumn: Integer;
 begin
   if not FComboVisible then
     Exit;
   LIndex := FComboHotIndex;
-  FComboVisible := False;
-  FComboNode := nil;
-  FComboColumn := -1;
-  FComboHotIndex := -1;
-  FComboWasCaptured := False;
-  if ACommit and (LIndex >= 0) and (LIndex < FComboItems.Count) then
-    CommitComboPick(LIndex)
+  LNode := FComboNode;
+  LColumn := FComboColumn;
+  if ACommit and (LNode <> nil) and (LIndex >= 0) and (LIndex < FComboItems.Count) then
+  begin
+    FComboVisible := False;
+    FComboHotIndex := -1;
+    FComboWasCaptured := False;
+    CommitComboPick(LIndex);
+    FComboNode := nil;
+    FComboColumn := -1;
+  end
   else
   begin
-    // A dismiss must reach the screen even without a following mouse move.
+    FComboVisible := False;
+    FComboNode := nil;
+    FComboColumn := -1;
+    FComboHotIndex := -1;
+    FComboWasCaptured := False;
     VisualChanged;
     NotifyActivity;
   end;
 end;
+
+
 { Applies a picked item: OnCellPick may veto; the accepted text is stored }
 { through the same OnNewText / OnEdited chain as the inline editor.       }
 procedure TSkiaVirtualTree.CommitComboPick(AIndex: Integer);
@@ -10034,11 +10204,11 @@ var
   LText: string;
   LMidY: Single;
 begin
-  LBtn := CellComboButtonRect(ACellRect);
+ LBtn := CellComboButtonRect(ACellRect);
   if LBtn.IsEmpty then
-    LRect := ACellRect
+    LRect := RectF(ACellRect.Left + SKTREE_CELL_HPADDING, ACellRect.Top, ACellRect.Right - SKTREE_CELL_HPADDING, ACellRect.Bottom)
   else
-    LRect := RectF(ACellRect.Left, ACellRect.Top, LBtn.Left - 2, ACellRect.Bottom);
+    LRect := RectF(ACellRect.Left + SKTREE_CELL_HPADDING, ACellRect.Top, LBtn.Left - 2, ACellRect.Bottom);
   LText := EllipsizeText(AText, LRect.Width);
   FPaintFill.Style := TSkPaintStyle.Fill;
   if vsDisabled in ANode.States then
@@ -10074,14 +10244,15 @@ begin
     LMidY := (LBtn.Top + LBtn.Bottom) / 2;
     if FComboVisible and (ANode = FComboNode) and (AColumn = FComboColumn) then
     begin
-      // open: chevron points up
-      ACanvas.DrawLine(LBtn.Left + 6, LMidY - 1.5, (LBtn.Left + LBtn.Right) / 2, LMidY + 2.5, FPaintStroke);
-      ACanvas.DrawLine((LBtn.Left + LBtn.Right) / 2, LMidY + 2.5, LBtn.Right - 6, LMidY - 1.5, FPaintStroke);
+      // open: the chevron points up
+      ACanvas.DrawLine(LBtn.Left + 6, LMidY + 1.5, (LBtn.Left + LBtn.Right) / 2, LMidY - 2.5, FPaintStroke);
+      ACanvas.DrawLine((LBtn.Left + LBtn.Right) / 2, LMidY - 2.5, LBtn.Right - 6, LMidY + 1.5, FPaintStroke);
     end
     else
     begin
-      ACanvas.DrawLine(LBtn.Left + 6, LMidY + 1.5, (LBtn.Left + LBtn.Right) / 2, LMidY - 2.5, FPaintStroke);
-      ACanvas.DrawLine((LBtn.Left + LBtn.Right) / 2, LMidY - 2.5, LBtn.Right - 6, LMidY + 1.5, FPaintStroke);
+      // closed: the chevron points down
+      ACanvas.DrawLine(LBtn.Left + 6, LMidY - 1.5, (LBtn.Left + LBtn.Right) / 2, LMidY + 2.5, FPaintStroke);
+      ACanvas.DrawLine((LBtn.Left + LBtn.Right) / 2, LMidY + 2.5, LBtn.Right - 6, LMidY - 1.5, FPaintStroke);
     end;
   end;
 end;
@@ -11299,7 +11470,7 @@ var
   LRect: TRectF;
   LText: string;
 begin
-  if (not FooterVisible) or (FColumns = nil) then
+  if (not FShowFooter) or (FColumns = nil) then
     Exit;
   LRect := RectF(0, FooterTop, Width, Height);
 
