@@ -4,7 +4,8 @@ A modern, high-performance **virtualized TreeGrid control for FireMonkey (FMX) a
 
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/LaMitaOne/Skia-VirtualTree)
 
-<img height="600" alt="Unbenannt" src="https://github.com/user-attachments/assets/655bef04-6479-432d-891c-b7de04fdea17" />
+<img height="500" alt="Unbenannt" src="https://github.com/user-attachments/assets/a837fe4f-d705-439c-b8de-61adf609c92c" />
+
 
 Sample Video: https://youtu.be/-ectqRxcu9M   
 
